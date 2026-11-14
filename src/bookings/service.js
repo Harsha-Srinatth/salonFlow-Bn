@@ -1,4 +1,5 @@
 import { v4 as uuid } from "uuid"
+import { getCustomerVisitSnapshot } from "../customers/service.js"
 import {
   addDaysToDateString,
   isTodayOrTomorrowInSalon,
@@ -443,10 +444,13 @@ export async function listReceptionBookingStylists() {
 
 export async function lookupReceptionCustomer({ customerEmail, customerPhone }) {
   const customer = await lookupWalkinCustomerByPhoneOrEmail({ customerEmail, customerPhone })
+  // Visit history comes from bookings, so it also covers walk-ins who never made an account.
+  const history = await getCustomerVisitSnapshot({ email: customerEmail, phone: customerPhone }).catch(() => null)
   if (!customer) {
     return {
       status: "NEW_CUSTOMER",
       customer: null,
+      history,
     }
   }
   if (!customer.isExistingCustomer) {
@@ -458,6 +462,7 @@ export async function lookupReceptionCustomer({ customerEmail, customerPhone }) 
   return {
     status: "EXISTING_CUSTOMER",
     customer,
+    history,
   }
 }
 

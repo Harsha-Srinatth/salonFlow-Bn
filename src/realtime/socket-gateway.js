@@ -212,3 +212,15 @@ export function publishNotificationEvent(notification) {
   const body = hasEnvelopeCryptoEnabled() ? { encrypted: encryptEnvelope(notification) } : notification
   if (notification.userId) ioRef.to(`notify:user:${notification.userId}`).emit("notification.created.v1", body)
 }
+
+/**
+ * Support chat events (`support.message.v1`, `support.read.v1`): to the customer's own room and to
+ * every admin. Message bodies never go to reception or stylists.
+ */
+export function publishSupportEvent(eventName, payload, { customerId } = {}) {
+  if (!ioRef || !payload) return
+  const body = hasEnvelopeCryptoEnabled() ? { encrypted: encryptEnvelope(payload) } : payload
+  const rooms = ["notify:role:ADMIN"]
+  if (customerId) rooms.push(`notify:user:${customerId}`)
+  ioRef.to(rooms).emit(eventName, body)
+}

@@ -12,6 +12,7 @@ import {
   getMembershipSegmentForUser,
 } from "../offers/service.js"
 import { createCustomerFeedback, ensureFeedbackSchema, listCustomerFeedback } from "../feedback/service.js"
+import { customerUnread, getCustomerThread, markCustomerRead, sendAsCustomer, sendSupportError } from "../support/service.js"
 import { drawRewardCard, ensureLoyaltySchema, getCustomerLoyaltyOverview, getCustomerRewardVault } from "../loyalty/service.js"
 import {
   createCustomerBookingController,
@@ -154,6 +155,37 @@ router.get("/queue/live", queueLiveRateLimit, getLiveQueueBoardController)
 router.get("/queue/me", queueLiveRateLimit, getMyQueuePositionController)
 router.get("/bookings/:id/invoice.pdf", downloadBookingInvoiceController)
 
+/* Support chat with the salon: one thread per customer. */
+router.get("/support", async (req, res) => {
+  try {
+    return res.json(await getCustomerThread(req.appUser.id, { before: req.query.before, limit: req.query.limit }))
+  } catch (error) {
+    return sendSupportError(res, error, "thread")
+  }
+})
+router.get("/support/unread", async (req, res) => {
+  try {
+    return res.json(await customerUnread(req.appUser.id))
+  } catch (error) {
+    return sendSupportError(res, error, "unread")
+  }
+})
+router.post("/support/messages", async (req, res) => {
+  try {
+    const result = await sendAsCustomer({ customer: req.appUser, body: req.body?.body, clientMessageId: req.body?.clientMessageId })
+    return res.status(result.duplicate ? 200 : 201).json(result)
+  } catch (error) {
+    return sendSupportError(res, error, "send")
+  }
+})
+router.post("/support/read", async (req, res) => {
+  try {
+    return res.json(await markCustomerRead({ customerId: req.appUser.id, upToSeq: req.body?.upToSeq }))
+  } catch (error) {
+    return sendSupportError(res, error, "read")
+  }
+})
+
 router.get("/feedback", async (req, res) => {
   try {
     const feedback = await listCustomerFeedback(req.appUser)
@@ -171,6 +203,7 @@ router.post("/bookings/:id/feedback", async (req, res) => {
       rating: req.body?.rating,
       comment: req.body?.comment,
       type: req.body?.type,
+      tags: req.body?.tags,
     })
     return res.status(201).json({ feedback })
   } catch (error) {

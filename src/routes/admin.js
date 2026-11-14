@@ -26,6 +26,8 @@ import { ensureOfferSchema, createComboOffer, createMembershipDiscount, createSe
 import { ensureMembershipSchema, getAdminMembershipCenter, upsertMembershipPlan } from "../membership/service.js"
 import { listMembershipPurchases, reconcileMembershipPurchase } from "../membership/purchases.js"
 import { ensureFeedbackSchema, getFeedbackSummary, listAdminFeedback, updateFeedbackStatus } from "../feedback/service.js"
+import { getAdminCustomer, listAdminCustomers } from "../customers/service.js"
+import { getInboxThread, listInbox, markSalonRead, openThreadForCustomer, searchCustomersForChat, sendAsSalon, sendSupportError, setThreadStatus } from "../support/service.js"
 import {
   approveReferral,
   deleteAdminRewardCard,
@@ -262,6 +264,12 @@ router.get("/feedback", async (req, res) => {
       listAdminFeedback({
         status: req.query.status,
         type: req.query.type,
+        rating: req.query.rating,
+        replied: req.query.replied,
+        stylistId: req.query.stylistId,
+        tag: req.query.tag,
+        q: req.query.q,
+        sort: req.query.sort,
         limit: req.query.limit,
         offset: req.query.offset,
       }),
@@ -273,12 +281,86 @@ router.get("/feedback", async (req, res) => {
     return res.status(500).json({ error: "Could not load feedback" })
   }
 })
+/* Support inbox. `:conversationId` (not `:id`, which must pass the UUID param guard anyway) */
+router.get("/support/conversations", async (req, res) => {
+  try {
+    return res.json(await listInbox({ filter: req.query.filter, q: req.query.q, limit: req.query.limit }))
+  } catch (error) {
+    return sendSupportError(res, error, "inbox")
+  }
+})
+router.get("/support/customers", async (req, res) => {
+  try {
+    return res.json({ customers: await searchCustomersForChat(req.query.q) })
+  } catch (error) {
+    return sendSupportError(res, error, "customers")
+  }
+})
+router.post("/support/conversations", async (req, res) => {
+  try {
+    return res.json(await openThreadForCustomer(req.body?.customerId))
+  } catch (error) {
+    return sendSupportError(res, error, "open")
+  }
+})
+router.get("/support/conversations/:conversationId", async (req, res) => {
+  try {
+    return res.json(await getInboxThread(req.params.conversationId, { before: req.query.before, limit: req.query.limit }))
+  } catch (error) {
+    return sendSupportError(res, error, "thread")
+  }
+})
+router.post("/support/conversations/:conversationId/messages", async (req, res) => {
+  try {
+    const result = await sendAsSalon({ staffUser: req.appUser, conversationId: req.params.conversationId, body: req.body?.body, clientMessageId: req.body?.clientMessageId })
+    return res.status(result.duplicate ? 200 : 201).json(result)
+  } catch (error) {
+    return sendSupportError(res, error, "send")
+  }
+})
+router.post("/support/conversations/:conversationId/read", async (req, res) => {
+  try {
+    return res.json(await markSalonRead({ conversationId: req.params.conversationId, upToSeq: req.body?.upToSeq }))
+  } catch (error) {
+    return sendSupportError(res, error, "read")
+  }
+})
+router.patch("/support/conversations/:conversationId", async (req, res) => {
+  try {
+    return res.json(await setThreadStatus({ conversationId: req.params.conversationId, status: req.body?.status }))
+  } catch (error) {
+    return sendSupportError(res, error, "status")
+  }
+})
+
+router.get("/customers", async (_req, res) => {
+  try {
+    return res.json(await listAdminCustomers())
+  } catch (error) {
+    console.error("Failed to load customers", error)
+    return res.status(500).json({ error: "Could not load customers" })
+  }
+})
+// Not `:id`: that param must be a UUID, and a customer key is base64url of their email/phone/name.
+router.get("/customers/:customerKey", async (req, res) => {
+  try {
+    const key = `${req.params.customerKey ?? ""}`
+    if (!/^[A-Za-z0-9_-]{1,400}$/.test(key)) return res.status(404).json({ error: "Customer not found" })
+    const data = await getAdminCustomer(key)
+    if (!data) return res.status(404).json({ error: "Customer not found" })
+    return res.json(data)
+  } catch (error) {
+    console.error("Failed to load customer", error)
+    return res.status(500).json({ error: "Could not load customer" })
+  }
+})
 router.patch("/feedback/:id", async (req, res) => {
   try {
     const feedback = await updateFeedbackStatus({
       feedbackId: `${req.params.id ?? ""}`.trim(),
       status: req.body?.status,
       adminResponse: req.body?.adminResponse,
+      internalNote: req.body?.internalNote,
       actorUserId: req.appUser.id,
     })
     return res.json({ feedback })
