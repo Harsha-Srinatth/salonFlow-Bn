@@ -11,18 +11,23 @@ export const haircuts = [
     name: "Classic Hair Cut",
     category: "HAIRCUTS & HAIR WASH",
     audience: "UNISEX",
+    // The menu prints "Trim, U-Cut, Straight Cut" as one line; each cut is its own option at that price.
     variants: [
-      ["Trim, U-Cut, Straight Cut", 450, 400],
-      ["Fringe / Bongs", 250, null],
+      ["Trim U-Cut", 450, 400],
+      ["Straight Cut", 450, 400],
+      ["Fringe Cut", 250, null],
     ],
     description:
-      "The Classic Hair Cut covers the everyday, uncomplicated cuts: a trim to tidy split or uneven ends, a U-cut that curves the back into a soft U shape, or a straight cut that keeps one clean line across the hair. Choose the Fringe / Bongs option when you only want the front fringe reshaped between full haircuts. Your stylist will talk through the length and shape before cutting, so you leave with a neat, easy-to-manage finish. It is a good fit for regular maintenance visits and for anyone who wants a simple, tidy cut rather than a layered or creative one. The Fringe / Bongs option is a quick, fringe-only service.",
+      "The Classic Hair Cut covers the everyday, uncomplicated cuts: a trim to tidy split or uneven ends, a U-cut that curves the back into a soft U shape, or a straight cut that keeps one clean line across the hair. Choose the Fringe Cut option when you only want the front fringe reshaped between full haircuts. Your stylist will talk through the length and shape before cutting, so you leave with a neat, easy-to-manage finish. It is a good fit for regular maintenance visits and for anyone who wants a simple, tidy cut rather than a layered or creative one. The Fringe Cut option is a quick, fringe-only service.",
   },
   {
     name: "Advance Hair Cut",
     category: "HAIRCUTS & HAIR WASH",
     audience: "UNISEX",
-    price: [1200, 1100],
+    variants: [
+      ["Layer Cut", 1200, 1100],
+      ["Creative Cut", 1200, 1100],
+    ],
     description:
       "The Advance Hair Cut is the salon's layered and creative cutting service. It covers a layer cut, where the hair is cut in graduated lengths to add movement and shape, as well as a creative cut for a more personalised or trend-led look. A hair wash is included in the service, so your hair is cleansed before and after the cut and you leave ready to style. Your stylist will discuss your hair type, the length you want to keep and how much maintenance you are comfortable with before starting. Choose this over the Classic Hair Cut when you want shape, texture or a fresh style, not just a tidy-up.",
   },

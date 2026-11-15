@@ -563,6 +563,7 @@ function toServiceDto(row) {
     images: buildServiceImageList(row.image_url, row.gallery_json),
     details: row.details_json && typeof row.details_json === "object" && !Array.isArray(row.details_json) ? row.details_json : {},
     variants: Array.isArray(row.variants_json) ? row.variants_json : [],
+    photoMeta: row.photo_meta_json && typeof row.photo_meta_json === "object" && !Array.isArray(row.photo_meta_json) ? row.photo_meta_json : {},
     discountPercent: Number(row.discount_percent ?? 0),
     isActive: Boolean(row.is_active),
   }
@@ -581,7 +582,7 @@ export async function listServiceCatalog({ includeInactive = false } = {}) {
 async function loadServiceCatalog({ includeInactive = false } = {}) {
   const { rows } = await pool.query(
     `
-      SELECT id, name, category, target_gender, base_price, member_price, duration_minutes, description, image_url, variants_json, discount_percent, is_active, details_json, gallery_json
+      SELECT id, name, category, target_gender, base_price, member_price, duration_minutes, description, image_url, variants_json, discount_percent, is_active, details_json, gallery_json, photo_meta_json
       FROM service_catalog
       WHERE ($1::boolean = TRUE OR is_active = TRUE)
       ORDER BY name ASC
@@ -603,6 +604,7 @@ export async function createServiceCatalogItem({
   variants,
   details,
   gallery,
+  photoMeta,
   createdBy,
 }) {
   const serviceId = uuid()
@@ -610,10 +612,10 @@ export async function createServiceCatalogItem({
     `
       INSERT INTO service_catalog (
         id, name, category, target_gender, base_price, duration_minutes,
-        description, image_url, variants_json, discount_percent, is_active, created_by, details_json, gallery_json, member_price
+        description, image_url, variants_json, discount_percent, is_active, created_by, details_json, gallery_json, member_price, photo_meta_json
       )
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,0,TRUE,$10,$11::jsonb,$12::jsonb,$13)
-      RETURNING id, name, category, target_gender, base_price, member_price, duration_minutes, description, image_url, variants_json, discount_percent, is_active, details_json, gallery_json
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,0,TRUE,$10,$11::jsonb,$12::jsonb,$13,$14::jsonb)
+      RETURNING id, name, category, target_gender, base_price, member_price, duration_minutes, description, image_url, variants_json, discount_percent, is_active, details_json, gallery_json, photo_meta_json
     `,
     [
       serviceId,
@@ -629,6 +631,7 @@ export async function createServiceCatalogItem({
       JSON.stringify(details ?? {}),
       JSON.stringify(gallery ?? []),
       memberPrice == null ? null : Number(memberPrice),
+      JSON.stringify(photoMeta ?? {}),
     ]
   )
   const service = rows[0]
@@ -652,6 +655,7 @@ export async function updateServiceCatalogItem({
   isActive,
   details,
   gallery,
+  photoMeta,
 }) {
   const { rows } = await pool.query(
     `
@@ -670,9 +674,10 @@ export async function updateServiceCatalogItem({
         details_json = COALESCE($12::jsonb, details_json),
         gallery_json = COALESCE($13::jsonb, gallery_json),
         member_price = $14,
+        photo_meta_json = COALESCE($15::jsonb, photo_meta_json),
         updated_at = NOW()
       WHERE id = $1
-      RETURNING id, name, category, target_gender, base_price, member_price, duration_minutes, description, image_url, variants_json, discount_percent, is_active, details_json, gallery_json
+      RETURNING id, name, category, target_gender, base_price, member_price, duration_minutes, description, image_url, variants_json, discount_percent, is_active, details_json, gallery_json, photo_meta_json
     `,
     [
       id,
@@ -690,6 +695,7 @@ export async function updateServiceCatalogItem({
       details === undefined ? null : JSON.stringify(details),
       gallery === undefined ? null : JSON.stringify(gallery),
       memberPrice == null ? null : Number(memberPrice),
+      photoMeta === undefined ? null : JSON.stringify(photoMeta),
     ]
   )
   if (rows[0]) await invalidateCatalogCaches()

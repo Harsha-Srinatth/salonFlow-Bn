@@ -68,6 +68,38 @@ export function normalizeGallery(input) {
   return out
 }
 
+/** Who a photo is for. A unisex service can carry men's and women's photos side by side. */
+export const PHOTO_AUDIENCES = ["MEN", "WOMEN", "BOY", "GIRL"]
+
+/**
+ * Per-photo tags: `{ [url]: { audience?, variant? } }`. `audience` limits a photo to one audience,
+ * `variant` ties it to one option of the service. Untagged photos need no entry. Tags for photos
+ * that are not on the service, or for options it does not have, are dropped.
+ *
+ * @param {{ images?: string[], variants?: { name: string }[] }} context `images` undefined skips the membership check
+ */
+export function normalizePhotoMeta(input, { images, variants = [] } = {}) {
+  if (input == null) return {}
+  if (typeof input !== "object" || Array.isArray(input)) throw badRequest("Photo tags must be an object")
+  const known = Array.isArray(images) ? new Set(images.filter(Boolean)) : null
+  const variantNames = new Map(variants.map(v => [`${v?.name ?? ""}`.trim().toLowerCase(), `${v?.name ?? ""}`.trim()]))
+  const out = {}
+  for (const [rawUrl, tags] of Object.entries(input)) {
+    const url = normalizeImageUrl(rawUrl, "Photo")
+    if (!url || (known && !known.has(url)) || !tags || typeof tags !== "object") continue
+    const entry = {}
+    const audience = `${tags.audience ?? ""}`.trim().toUpperCase()
+    if (audience) {
+      if (!PHOTO_AUDIENCES.includes(audience)) throw badRequest("Photo audience must be men, women, boy or girl")
+      entry.audience = audience
+    }
+    const variant = variantNames.get(`${tags.variant ?? ""}`.trim().toLowerCase())
+    if (variant) entry.variant = variant
+    if (Object.keys(entry).length) out[url] = entry
+  }
+  return out
+}
+
 /** Primary image first, then gallery photos, without duplicates. */
 export function buildServiceImageList(primary, gallery) {
   const list = []

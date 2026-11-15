@@ -37,7 +37,7 @@ import {
 } from "./cancellation-policy.js"
 import { canTransitionBookingStatus, normalizeBookingStatus, sanitizeBookingFilters } from "./validators.js"
 import { normalizeVariants, parseVariantSelections, priceCatalogForBooking } from "./variant-pricing.js"
-import { normalizeGallery, normalizeImageUrl, normalizeServiceDetails } from "./service-details.js"
+import { normalizeGallery, normalizeImageUrl, normalizePhotoMeta, normalizeServiceDetails } from "./service-details.js"
 import {
   createServiceCatalogItem,
   createBooking,
@@ -694,6 +694,7 @@ export async function createAdminService({ payload, actorUserId }) {
   const gallery = normalizeGallery(payload?.gallery)
   const variants = normalizeVariants(payload?.variants, { defaultDuration: Number(payload?.duration) || DEFAULT_SERVICE_DURATION_MINUTES })
   const memberPrice = normalizeMemberPrice(payload?.memberPrice)
+  const photoMeta = normalizePhotoMeta(payload?.photoMeta, { images: [image, ...gallery], variants })
   if (!name) throw Object.assign(new Error("Service name is required"), { code: "BAD_REQUEST" })
   if (!category) throw Object.assign(new Error("Service category is required"), { code: "BAD_REQUEST" })
   if (!targetGender) throw Object.assign(new Error("Service audience must be men, women, unisex, boy, or girl"), { code: "BAD_REQUEST" })
@@ -713,6 +714,7 @@ export async function createAdminService({ payload, actorUserId }) {
     variants,
     details,
     gallery,
+    photoMeta,
     createdBy: actorUserId,
   })
   auditAuthAsync("auth", "admin_service_created", {
@@ -739,6 +741,11 @@ export async function updateAdminService({ serviceId, payload, actorUserId }) {
   const gallery = payload?.gallery === undefined ? undefined : normalizeGallery(payload.gallery)
   const variants = normalizeVariants(payload?.variants, { defaultDuration: Number(payload?.duration) || DEFAULT_SERVICE_DURATION_MINUTES })
   const memberPrice = normalizeMemberPrice(payload?.memberPrice)
+  // Omitted = keep the stored tags (older admin clients, and the live/hidden switch, do not send them).
+  const photoMeta =
+    payload?.photoMeta === undefined
+      ? undefined
+      : normalizePhotoMeta(payload.photoMeta, { images: gallery === undefined ? undefined : [image, ...gallery], variants })
   if (!serviceId) throw Object.assign(new Error("Service id is required"), { code: "BAD_REQUEST" })
   if (!name || !category || !targetGender) throw Object.assign(new Error("Name, category and gender are required"), { code: "BAD_REQUEST" })
   if (!Number.isFinite(basePrice) || basePrice <= 0) throw Object.assign(new Error("Base price must be greater than 0"), { code: "BAD_REQUEST" })
@@ -763,6 +770,7 @@ export async function updateAdminService({ serviceId, payload, actorUserId }) {
     isActive,
     details,
     gallery,
+    photoMeta,
   })
   if (!updated) throw Object.assign(new Error("Service not found"), { code: "NOT_FOUND" })
   auditAuthAsync("auth", "admin_service_updated", {
