@@ -1047,8 +1047,21 @@ export async function createPaidCustomerBookingInTransaction(client, { payload, 
   return { created, stylistId: ctx.stylistId }
 }
 
+const HHMM = /^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$/
+
+/** The id must be an existing stylist; anything else is a 404, not a foreign-key 500. */
+async function assertStylistExists(stylistId) {
+  const { rows } = await pool.query(`SELECT 1 FROM users WHERE id = $1 AND role = 'STAFF'`, [stylistId])
+  if (!rows[0]) throw Object.assign(new Error("Stylist not found"), { code: "NOT_FOUND" })
+}
+
 export async function upsertAdminStylistShift({ stylistId, shiftStart, shiftEnd, isActive, actorUserId }) {
   if (!stylistId) throw Object.assign(new Error("Stylist id is required"), { code: "BAD_REQUEST" })
+  if (!HHMM.test(`${shiftStart}`) || !HHMM.test(`${shiftEnd}`)) {
+    throw Object.assign(new Error("Shift times must be HH:MM (24-hour)"), { code: "BAD_REQUEST" })
+  }
+  if (shiftStart >= shiftEnd) throw Object.assign(new Error("Shift must end after it starts"), { code: "BAD_REQUEST" })
+  await assertStylistExists(stylistId)
   const shift = await upsertStylistShift({ stylistId, shiftStart, shiftEnd, isActive })
   auditAuthAsync("auth", "admin_shift_upserted", { adminUserId: actorUserId, stylistId })
   return shift
@@ -1056,6 +1069,11 @@ export async function upsertAdminStylistShift({ stylistId, shiftStart, shiftEnd,
 
 export async function addAdminStylistLeave({ stylistId, leaveStart, leaveEnd, note, actorUserId }) {
   if (!stylistId || !leaveStart || !leaveEnd) throw Object.assign(new Error("stylistId, leaveStart and leaveEnd are required"), { code: "BAD_REQUEST" })
+  const start = new Date(leaveStart)
+  const end = new Date(leaveEnd)
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw Object.assign(new Error("Leave dates are not valid"), { code: "BAD_REQUEST" })
+  if (end <= start) throw Object.assign(new Error("Leave must end after it starts"), { code: "BAD_REQUEST" })
+  await assertStylistExists(stylistId)
   const leave = await createStylistLeave({ stylistId, leaveStart, leaveEnd, note, createdBy: actorUserId })
   auditAuthAsync("auth", "admin_leave_created", { adminUserId: actorUserId, stylistId })
   return leave

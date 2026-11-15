@@ -180,8 +180,13 @@ export async function getBusinessProfile() {
 }
 
 export async function updateBusinessProfile({ payload, actorUserId }) {
-  const profile = normalizeBusinessProfile(payload)
   await ensureBusinessSchema()
+  // Merge over what is saved: a partial or empty body must never blank the salon's address,
+  // phone and hours (it used to replace the whole profile with empty fields).
+  const { profile: current } = await getBusinessProfile()
+  const incoming = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {}
+  const profile = normalizeBusinessProfile({ ...current, ...incoming })
+  if (!profile.businessName) throw Object.assign(new Error("Business name is required"), { code: "BAD_REQUEST" })
   await pool.query(
     `
       INSERT INTO business_profile (id, profile_json, updated_by, updated_at)

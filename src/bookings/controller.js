@@ -292,6 +292,7 @@ export async function upsertStaffShiftController(req, res) {
     return sendPayload(req, res, 200, { shift })
   } catch (error) {
     if (error?.code === "BAD_REQUEST") return sendPayload(req, res, 400, { error: error.message })
+    if (error?.code === "NOT_FOUND") return sendPayload(req, res, 404, { error: error.message })
     console.error("Failed to upsert shift", error)
     return sendPayload(req, res, 500, { error: "Internal server error" })
   }
@@ -310,6 +311,7 @@ export async function createStaffLeaveController(req, res) {
     return sendPayload(req, res, 201, { leave })
   } catch (error) {
     if (error?.code === "BAD_REQUEST") return sendPayload(req, res, 400, { error: error.message })
+    if (error?.code === "NOT_FOUND") return sendPayload(req, res, 404, { error: error.message })
     console.error("Failed to create leave", error)
     return sendPayload(req, res, 500, { error: "Internal server error" })
   }
