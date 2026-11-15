@@ -45,7 +45,8 @@ chmod 644 "$APP_DIR/Caddyfile"
 
 # --- image -------------------------------------------------------------------
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY"
-docker pull "$IMAGE"
+# An image built on this host (no local Docker on the deploying PC) is used as is.
+docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
 docker network inspect sahasra >/dev/null 2>&1 || docker network create sahasra
 
 docker rm -f sahasra-api >/dev/null 2>&1 || true
