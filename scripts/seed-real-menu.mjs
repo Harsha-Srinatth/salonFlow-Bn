@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url"
 import dotenv from "dotenv"
 import pg from "pg"
 import { MENU, validateMenu } from "./menu/index.mjs"
+import { serviceCatalogCorrections } from "./menu/catalog-corrections.mjs"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 dotenv.config({ path: path.join(here, "..", ".env") })
@@ -89,12 +90,13 @@ try {
     const basePrice = variants.length ? Math.min(...variants.map(v => v.price)) : s.price[0]
     const memberPrice = variants.length ? null : s.price[1]
     const id = randomUUID()
+    const description = serviceCatalogCorrections[`${s.category}|${s.name}|${s.audience}`]?.description ?? s.description
     await client.query(
       `INSERT INTO service_catalog
          (id, name, category, target_gender, base_price, member_price, duration_minutes, description, image_url,
           variants_json, discount_percent, is_active, details_json, gallery_json)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,$9::jsonb,0,$10,'{}'::jsonb,'[]'::jsonb)`,
-      [id, s.name, s.category, s.audience, basePrice, memberPrice, DEFAULT_DURATION, s.description, JSON.stringify(variants), s.active !== false]
+      [id, s.name, s.category, s.audience, basePrice, memberPrice, DEFAULT_DURATION, description, JSON.stringify(variants), s.active !== false]
     )
     inserted.push({ id, audience: s.audience })
   }

@@ -17,7 +17,7 @@ export const SERVICE_DETAIL_SECTIONS = {
   aftercare: 1500, // after the appointment
 }
 
-export const MAX_GALLERY_IMAGES = 8
+export const MAX_GALLERY_IMAGES = 13
 
 function badRequest(message) {
   return Object.assign(new Error(message), { code: "BAD_REQUEST" })
