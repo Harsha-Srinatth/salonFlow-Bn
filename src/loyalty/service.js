@@ -4,6 +4,8 @@ import { pool } from "../lib/db-pool.js"
 import { GENDER_FEMALE, GENDER_MALE, hasStatedGender, normalizeCustomerGender } from "../lib/gender.js"
 import { createSchemaEnsurer } from "../lib/schema-guard.js"
 import { withTransaction } from "../bookings/repository.js"
+import { ensureBookingsSchema } from "../bookings/schema-init.js"
+import { buildServiceImageList } from "../bookings/service-details.js"
 import { notifyUser } from "../notifications/service.js"
 import {
   REFERRAL_RISK_DEFAULTS,
@@ -1026,18 +1028,32 @@ function eligibleServiceGendersFor(customerGender) {
   return ["UNISEX"]
 }
 
-function toRewardCardDto(row) {
+function rewardPhoto(row, gender) {
+  const audience = eligibleServiceGendersFor(gender)[0]
+  const photos = buildServiceImageList(row.image_url, row.gallery_json)
+  const tag = url => row.photo_meta_json?.[url]?.audience
+  // A shared service's untagged cover may depict any audience.
+  return (audience !== "UNISEX" && photos.find(url => tag(url) === audience))
+    || (row.target_gender === audience && audience !== "UNISEX" && photos.find(url => !tag(url)))
+    || null
+}
+
+function toRewardCardDto(row, image = row.image_url ?? null) {
   return {
     id: row.id,
     serviceId: row.service_id,
     serviceName: row.service_name,
     serviceBasePrice: Number(row.base_price ?? 0),
     serviceTargetGender: row.target_gender,
-    serviceImageUrl: row.image_url ?? null,
+    serviceImageUrl: image,
     rank: Number(row.rank ?? 1),
     probabilityPercent: Number(row.probability_percent ?? 0),
     isActive: Boolean(row.is_active),
   }
+}
+
+function toCustomerRewardCard(row, gender) {
+  return { ...toRewardCardDto(row, rewardPhoto(row, gender)), serviceImageAudienceChecked: true }
 }
 
 export async function listAdminRewardCards() {
@@ -1048,7 +1064,7 @@ export async function listAdminRewardCards() {
     JOIN service_catalog s ON s.id = c.service_id
     ORDER BY c.rank ASC, c.created_at ASC
   `)
-  return rows.map(toRewardCardDto)
+  return rows.map(row => toRewardCardDto(row))
 }
 
 export async function saveAdminRewardCard({ id, serviceId, rank, probabilityPercent, isActive, actorUserId }) {
@@ -1095,20 +1111,32 @@ function toRewardWinDto(row) {
   }
 }
 
-export async function getCustomerRewardVault({ userId, gender }) {
+async function listEligibleRewardRows(gender) {
+  await ensureBookingsSchema()
   await ensureLoyaltySchema()
-  const genders = eligibleServiceGendersFor(gender)
-  const { rows: cardRows } = await pool.query(
+  const { rows } = await pool.query(
     `
-      SELECT c.*, s.name AS service_name, s.base_price, s.target_gender, s.image_url
+      SELECT c.*, s.name AS service_name, s.base_price, s.target_gender, s.image_url, s.gallery_json, s.photo_meta_json
       FROM referral_reward_cards c
       JOIN service_catalog s ON s.id = c.service_id
       WHERE c.is_active = TRUE AND s.is_active = TRUE AND s.target_gender = ANY($1::text[])
-      ORDER BY c.rank ASC
-      LIMIT 5
+      ORDER BY c.rank ASC, c.created_at ASC, c.id ASC
     `,
-    [genders]
+    [eligibleServiceGendersFor(gender)]
   )
+  return rows
+}
+
+export async function listPublicRewardCards(gender) {
+  const rows = await listEligibleRewardRows(gender)
+  return rows.map(row => {
+    const { id, serviceName, serviceBasePrice, serviceImageUrl } = toRewardCardDto(row, rewardPhoto(row, gender))
+    return { id, serviceName, serviceBasePrice, serviceImageUrl }
+  })
+}
+
+export async function getCustomerRewardVault({ userId, gender }) {
+  const cardRows = await listEligibleRewardRows(gender)
   const { rows: pendingRows } = await pool.query(
     `
       SELECT r.id, u.name AS referred_name
@@ -1131,7 +1159,7 @@ export async function getCustomerRewardVault({ userId, gender }) {
     [userId]
   )
   return {
-    cards: cardRows.map(toRewardCardDto),
+    cards: cardRows.map(row => toCustomerRewardCard(row, gender)),
     pendingDraws: pendingRows.map(row => ({ referralId: row.id, referredName: row.referred_name })),
     wins: winRows.map(toRewardWinDto),
     // Accounts registered before gender was asked see a unisex-only pool. The
@@ -1162,16 +1190,7 @@ export async function drawRewardCard({ userId, referralId, gender }) {
     throw Object.assign(new Error("GENDER_REQUIRED"), { code: "BAD_REQUEST" })
   }
 
-  const genders = eligibleServiceGendersFor(gender)
-  const { rows: cardRows } = await pool.query(
-    `
-      SELECT c.*, s.name AS service_name, s.base_price, s.target_gender, s.image_url
-      FROM referral_reward_cards c
-      JOIN service_catalog s ON s.id = c.service_id
-      WHERE c.is_active = TRUE AND s.is_active = TRUE AND s.target_gender = ANY($1::text[])
-    `,
-    [genders]
-  )
+  const cardRows = await listEligibleRewardRows(gender)
   if (!cardRows.length) {
     throw Object.assign(new Error("No reward cards are configured yet — check back soon"), { code: "NOT_FOUND" })
   }
@@ -1211,7 +1230,7 @@ export async function drawRewardCard({ userId, referralId, gender }) {
 
   return {
     winId,
-    card: toRewardCardDto(picked),
+    card: toCustomerRewardCard(picked, gender),
   }
 }
 

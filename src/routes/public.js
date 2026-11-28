@@ -1,10 +1,24 @@
 import express from "express"
 import { ensureBusinessSchema, getPublicBusinessInfo } from "../business/service.js"
 import { getLegalDocument } from "../legal/service.js"
+import { listPublicRewardCards } from "../loyalty/service.js"
+import { parseSelectableGender } from "../lib/gender.js"
 import { publicInfoRateLimit } from "../middleware/rate-limiters.js"
 
 /** Unauthenticated, read-only endpoints for the public landing page. Nothing here is private. */
 const router = express.Router()
+
+router.get("/rewards", publicInfoRateLimit, async (req, res, next) => {
+  const gender = parseSelectableGender(req.query.gender)
+  if (!gender) return res.status(400).json({ error: "Choose a reward audience" })
+  try {
+    const cards = await listPublicRewardCards(gender)
+    res.set("Cache-Control", "public, max-age=60")
+    return res.json({ cards })
+  } catch (error) {
+    return next(error)
+  }
+})
 
 router.get("/business", publicInfoRateLimit, async (_req, res) => {
   await ensureBusinessSchema()
