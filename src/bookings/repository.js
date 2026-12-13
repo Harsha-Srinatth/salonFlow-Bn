@@ -1201,7 +1201,17 @@ function toPaymentHistoryDto(row) {
     paymentMode: row.payment_mode,
     collectedAt: row.collected_at,
     collectedByName: row.collected_by_name ?? "—",
+    // List price and offer of the booking behind an incoming payment, so the receipt can show
+    // why the amount paid is below the menu price. Null for refunds, walk-ins and plans.
+    ...bookingPriceBreakdown(row, meta.isRefund),
   }
+}
+
+function bookingPriceBreakdown(row, isRefund) {
+  const discount = Number(row.booking_discount_amount ?? 0)
+  const total = Number(row.booking_total_amount ?? 0)
+  if (isRefund || !row.booking_id || !(discount > 0) || !(total > 0)) return { listAmount: null, discountAmount: null }
+  return { listAmount: total, discountAmount: discount }
 }
 
 export async function listPaymentTransactions({ month, paymentMode, from, to, limit = 100, offset = 0 }) {
@@ -1248,7 +1258,9 @@ export async function listPaymentTransactions({ month, paymentMode, from, to, li
         u.name AS collected_by_name,
         b.service_name AS booking_service_name,
         b.service_items_json,
-        b.status AS booking_status
+        b.status AS booking_status,
+        b.total_amount AS booking_total_amount,
+        b.discount_amount AS booking_discount_amount
       FROM payment_transactions p
       LEFT JOIN users u ON u.id = p.collected_by
       LEFT JOIN bookings b ON b.id = p.booking_id
@@ -1355,7 +1367,9 @@ export async function getPaymentHistoryById(paymentId, db = pool) {
         u.name AS collected_by_name,
         b.service_name AS booking_service_name,
         b.service_items_json,
-        b.status AS booking_status
+        b.status AS booking_status,
+        b.total_amount AS booking_total_amount,
+        b.discount_amount AS booking_discount_amount
       FROM payment_transactions p
       LEFT JOIN users u ON u.id = p.collected_by
       LEFT JOIN bookings b ON b.id = p.booking_id
