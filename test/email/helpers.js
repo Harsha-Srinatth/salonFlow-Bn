@@ -2,6 +2,9 @@ import express from "express"
 import cookieParser from "cookie-parser"
 import "../../src/lib/async-routes.js"
 import authRoutes from "../../src/routes/auth.js"
+import adminRoutes from "../../src/routes/admin.js"
+import staffRoutes from "../../src/routes/staff.js"
+import receptionRoutes from "../../src/routes/reception.js"
 import emailRoutes from "../../src/routes/email.js"
 import { sesWebhookHandler } from "../../src/email/events.js"
 import { runEmailWorkerOnce } from "../../src/email/service.js"
@@ -16,6 +19,9 @@ export async function startApp() {
   app.use(cookieParser())
   app.use("/api/auth", authRoutes)
   app.use("/api/email", emailRoutes)
+  app.use("/api/admin", adminRoutes)
+  app.use("/api/staff", staffRoutes)
+  app.use("/api/reception", receptionRoutes)
   app.use((err, _req, res, _next) => {
     const status = Number(err?.status) || 500
     res.status(status).json({ error: err?.expose ? err.message : "Internal server error" })

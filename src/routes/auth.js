@@ -1,11 +1,10 @@
 /**
  * Authentication and session HTTP routes for customers, staff, and password lifecycle.
  * Security controls applied here: IP rate limits (see `middleware/rate-limiters.js`), per-IP+email login lockout
- * after repeated bad passwords (`lib/login-lockout.js`), structured audit lines (`lib/audit-log.js`), and short-lived
- * staff setup tokens (`STAFF_SETUP_TOKEN_TTL`, default 5m). Multi-factor authentication is not implemented yet.
+ * after repeated bad passwords (`lib/login-lockout.js`), structured audit lines (`lib/audit-log.js`), and a shared sign-in flow.
  */
 import express from "express"
-import { randomBytes, randomUUID } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import { pool } from "../lib/db-pool.js"
 import { getClientIp } from "../lib/client-ip.js"
 import { auditAuthAsync } from "../lib/audit-log.js"
@@ -19,7 +18,7 @@ import {
   consumePasswordResetOobWithPassword,
   sendPasswordResetEmailToolkit,
 } from "../lib/firebase-identity-toolkit.js"
-import { requireFirebaseAuth, requireFreshFirebaseToken } from "../middleware/auth.js"
+import { requireFirebaseAuth, requireFreshFirebaseToken, requireAnyAppRole } from "../middleware/auth.js"
 import { ensureUserProfileSchema } from "../auth/schema-init.js"
 import { ensureEmailSchema } from "../email/schema.js"
 import { GENDER_UNSPECIFIED, normalizeCustomerGender, parseSelectableGender } from "../lib/gender.js"
@@ -36,7 +35,6 @@ import { USER_PROFILE_COLUMNS, toAppUserDto } from "../lib/user-dto.js"
 import { applyReferralOnSignup, registerDeviceForUser } from "../loyalty/service.js"
 import {
   loginRateLimit,
-  staffLoginRateLimit,
   sessionSyncRateLimit,
   phoneExistsRateLimit,
   emailExistsRateLimit,
@@ -45,14 +43,10 @@ import {
   emailTokenRateLimit,
   registerRateLimit,
   resendVerificationRateLimit,
-  staffFirebaseVerifyRateLimit,
-  staffSetPasswordRateLimit,
 } from "../middleware/rate-limiters.js"
 import bcrypt from "bcryptjs"
-import { invalidateStylistRoster } from "../lib/catalog-cache.js"
 import { isSessionTokenLive } from "../middleware/auth.js"
-import { signStaffAccessToken, signStaffSetupToken, verifyStaffAccessToken, verifyStaffSetupToken } from "../lib/tokens.js"
-import { verifyFirebaseToken } from "../lib/firebase-admin.js"
+import { signStaffAccessToken, verifyStaffAccessToken } from "../lib/tokens.js"
 import { emailConfig, publicAuthConfig } from "../email/config.js"
 import { setMarketingConsent } from "../email/marketing.js"
 import {
@@ -282,6 +276,14 @@ async function handlePostSession(req, res) {
     phone: verifiedPhone,
   })
 
+  if (["STAFF", "RECEPTIONIST"].includes(dbUser?.role)) {
+    const verifiedMailbox = firebase.email_verified === true
+      && normalizeEmailForLookup(firebase.email) === normalizeEmailForLookup(dbUser.email)
+    if (dbUser.account_status !== "ACTIVE" || (dbUser.firebase_uid ? dbUser.firebase_uid !== firebase.uid : !verifiedMailbox)) {
+      return res.status(403).json({ error: "Sign in with your registered email account." })
+    }
+  }
+
   // A signup still waiting for its email link. Only proof of that mailbox can finish it: a
   // verified-phone match does not, because the number on a pending signup was never confirmed.
   if (dbUser?.pending_email_signup_at) {
@@ -354,7 +356,7 @@ async function handlePostSession(req, res) {
     // which is what forced every new email/password signup through a
     // "forgot password" round trip before their first sign-in.
     const signupPassword = `${req.body?.password ?? ""}`
-    // Same rule as password reset and staff setup. A password that is supplied but too short
+    // Same rule as password reset. A password that is supplied but too short
     // used to be dropped silently, leaving an account that could never log in with it.
     // bcrypt ignores everything past 72 bytes, so longer input is refused rather than truncated.
     if (signupPassword && (signupPassword.length < 8 || Buffer.byteLength(signupPassword) > 72)) {
@@ -557,7 +559,7 @@ async function handleValidatePasswordReset(req, res) {
 async function handleCompletePasswordReset(req, res) {
   const ip = getClientIp(req)
   const { email } = await completePasswordReset({ token: req.body?.token, newPassword: req.body?.newPassword, ip })
-  clearPasswordLoginFailures(ip, normalizeEmailForLookup(email))
+  await clearPasswordLoginFailures(ip, normalizeEmailForLookup(email))
   return res.json({ success: true })
 }
 
@@ -576,7 +578,7 @@ async function handleAppLogin(req, res) {
     return res.status(400).json({ error: "Email and password are required" })
   }
   try {
-    assertPasswordLoginNotLocked(ip, normalizedEmail)
+    await assertPasswordLoginNotLocked(ip, normalizedEmail)
   } catch (e) {
     if (e.code === "LOCKED") {
       auditAuthAsync("auth", "login_locked", { ip, emailHint: `${normalizedEmail.slice(0, 2)}…`, retryAfterSeconds: e.retryAfterSeconds })
@@ -601,7 +603,7 @@ async function handleAppLogin(req, res) {
   if (!user) {
     // Same work as a wrong password, so response time does not reveal which addresses exist.
     await bcrypt.compare(`${password ?? ""}`, await unknownUserHash())
-    recordPasswordLoginFailure(ip, normalizedEmail)
+    await recordPasswordLoginFailure(ip, normalizedEmail)
     auditAuthAsync("auth", "login_failure", { ip, reason: "unknown_user", emailHint: `${normalizedEmail.slice(0, 2)}…` })
     return res.status(401).json({ error: "Invalid credentials" })
   }
@@ -609,7 +611,7 @@ async function handleAppLogin(req, res) {
     // Only someone holding the right password learns the account is unconfirmed; to anyone else
     // this looks like any other wrong password.
     if (!(await bcrypt.compare(`${password ?? ""}`, user.password_hash ?? ""))) {
-      recordPasswordLoginFailure(ip, normalizedEmail)
+      await recordPasswordLoginFailure(ip, normalizedEmail)
       auditAuthAsync("auth", "login_failure", { ip, reason: "bad_password", userId: user.id })
       return res.status(401).json({ error: "Invalid credentials" })
     }
@@ -639,11 +641,11 @@ async function handleAppLogin(req, res) {
   }
   const isValidPassword = await bcrypt.compare(`${password ?? ""}`, user.password_hash)
   if (!isValidPassword) {
-    recordPasswordLoginFailure(ip, normalizedEmail)
+    await recordPasswordLoginFailure(ip, normalizedEmail)
     auditAuthAsync("auth", "login_failure", { ip, reason: "bad_password", userId: user.id })
     return res.status(401).json({ error: "Invalid credentials" })
   }
-  clearPasswordLoginFailures(ip, normalizedEmail)
+  await clearPasswordLoginFailures(ip, normalizedEmail)
   const { rows: epochRows } = await pool.query("SELECT app_session_epoch FROM users WHERE id = $1", [user.id])
   const accessToken = await signStaffAccessToken(user.id, undefined, { sessionEpoch: Number(epochRows[0]?.app_session_epoch ?? 0) })
   auditAuthAsync("auth", "login_success", {
@@ -718,90 +720,6 @@ async function handleLogout(req, res) {
 }
 
 /**
- * POST /api/auth/staff/login
- * Staff/receptionist login; same lockout model as app login but separate rate limit bucket.
- *
- * @type {import("express").RequestHandler}
- */
-async function handleStaffLogin(req, res) {
-  const ip = getClientIp(req)
-  const { email, password } = req.body ?? {}
-  const normalizedEmail = normalizeEmailForLookup(email)
-  if (!normalizedEmail || !password) {
-    return res.status(400).json({ error: "Email and password are required" })
-  }
-  try {
-    assertPasswordLoginNotLocked(ip, normalizedEmail)
-  } catch (e) {
-    if (e.code === "LOCKED") {
-      auditAuthAsync("auth", "staff_login_locked", { ip, retryAfterSeconds: e.retryAfterSeconds })
-      return res.status(429).json({
-        error: "TOO_MANY_ATTEMPTS",
-        retryAfterSeconds: e.retryAfterSeconds,
-        message: e.message,
-      })
-    }
-    throw e
-  }
-  const { rows } = await pool.query(
-    `
-      SELECT id, name, email, role, phone, account_status, password_hash
-      FROM users
-      WHERE lower(btrim(email)) = $1
-      LIMIT 1
-    `,
-    [normalizedEmail]
-  )
-  const user = rows[0]
-  if (!user || !["STAFF", "RECEPTIONIST"].includes(user.role)) {
-    // Only an unknown address counts as a failed attempt here. The customer sign-in
-    // form tries this endpoint first and falls back to /api/auth/login, so counting
-    // "this is a customer, not staff" as a failure spent the shared IP+email lockout
-    // budget on every ordinary customer login — five correct sign-ins in a row would
-    // lock the account out with TOO_MANY_ATTEMPTS. A genuinely wrong password is
-    // still recorded, by whichever handler actually checks it.
-    if (!user && normalizedEmail) recordPasswordLoginFailure(ip, normalizedEmail)
-    auditAuthAsync("auth", "staff_login_failure", { ip, reason: user ? "not_staff_role" : "unknown_user" })
-    return res.status(401).json({ error: "Invalid credentials" })
-  }
-  if (user.account_status !== "ACTIVE") {
-    auditAuthAsync("auth", "staff_login_failure", { ip, reason: "not_active", userId: user.id })
-    return res.status(401).json({ error: "VERIFY_PHONE_FIRST" })
-  }
-  if (!user.password_hash) {
-    auditAuthAsync("auth", "staff_login_failure", { ip, reason: "needs_password", userId: user.id })
-    return res.status(401).json({ error: "NEEDS_PASSWORD" })
-  }
-  const isValidPassword = await bcrypt.compare(`${password ?? ""}`, user.password_hash)
-  if (!isValidPassword) {
-    recordPasswordLoginFailure(ip, normalizedEmail)
-    auditAuthAsync("auth", "staff_login_failure", { ip, reason: "bad_password", userId: user.id })
-    return res.status(401).json({ error: "Invalid credentials" })
-  }
-  clearPasswordLoginFailures(ip, normalizedEmail)
-  // One valid session per staff account: the new id replaces any previous one.
-  const sessionJti = randomUUID()
-  await pool.query("UPDATE users SET staff_session_jti = $2 WHERE id = $1", [user.id, sessionJti])
-  const accessToken = await signStaffAccessToken(user.id, sessionJti)
-  auditAuthAsync("auth", "staff_login_success", { ip, userId: user.id, role: user.role })
-  res.cookie("app_access_token", "", {
-  maxAge: 0,
-  httpOnly: true,
-  secure: isProduction,
-  sameSite: isProduction ? "none" : "lax",
-  path: "/",
-})
-  res.cookie("staff_access_token", accessToken, {
-    httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? "none" : "lax",
-    path: "/",
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  })
-  return res.json({ user: { id: user.id, name: user.name, email: user.email, role: user.role } })
-}
-
-/**
  * POST /api/auth/staff/logout
  *
  * @type {import("express").RequestHandler}
@@ -828,70 +746,6 @@ async function handleStaffLogout(req, res) {
 })
   auditAuthAsync("auth", "staff_logout", { ip: getClientIp(req) })
   return res.json({ success: true })
-}
-
-/**
- * GET /api/auth/staff/me
- *
- * @type {import("express").RequestHandler}
- */
-async function handleStaffMe(req, res) {
-  const token = req.cookies?.staff_access_token
-  if (!token) return res.json({ user: null })
-  try {
-    const payload = await verifyStaffAccessToken(token)
-    const { rows: staffRows } = await pool.query(
-      `SELECT ${USER_PROFILE_COLUMNS}, staff_session_jti FROM users WHERE id = $1 LIMIT 1`,
-      [payload.sub]
-    )
-    const user = staffRows[0]
-    if (!user || !payload.jti || payload.jti !== user.staff_session_jti) return res.json({ user: null })
-    return res.json({ user: { id: user.id, name: user.name, email: user.email, role: user.role, accountStatus: user.account_status } })
-  } catch {
-    return res.json({ user: null })
-  }
-}
-
-/**
- * POST /api/auth/staff/verify-firebase-phone
- * Exchanges a Firebase SMS ID token for a short setup JWT (now 5m TTL by default).
- *
- * @type {import("express").RequestHandler}
- */
-async function handleStaffVerifyFirebasePhone(req, res) {
-  const ip = getClientIp(req)
-  try {
-    const auth = req.headers.authorization ?? ""
-    const token = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length) : ""
-    if (!token) return res.status(400).json({ error: "Missing Firebase ID token" })
-    const decoded = await verifyFirebaseToken(token)
-    const phone = decoded.phone_number
-    if (!phone) return res.status(400).json({ error: "Phone not present in Firebase token" })
-    const { rows } = await pool.query(
-      `
-        SELECT id, role
-        FROM users
-        WHERE phone = $1
-        LIMIT 1
-      `,
-      [phone]
-    )
-    const user = rows[0]
-    if (!user) {
-      auditAuthAsync("auth", "staff_firebase_verify_failure", { ip, reason: "no_user_for_phone" })
-      return res.status(404).json({ error: "No staff account found for this phone" })
-    }
-    if (!["STAFF", "RECEPTIONIST"].includes(user.role)) {
-      auditAuthAsync("auth", "staff_firebase_verify_failure", { ip, reason: "not_staff", userId: user.id })
-      return res.status(403).json({ error: "Not a staff account" })
-    }
-    const setupToken = await signStaffSetupToken({ sub: user.id, phone })
-    auditAuthAsync("auth", "staff_firebase_verify_success", { ip, userId: user.id })
-    return res.json({ setupToken })
-  } catch (error) {
-    auditAuthAsync("auth", "staff_firebase_verify_failure", { ip, reason: "token_or_server", message: error instanceof Error ? error.message : "error" })
-    return res.status(400).json({ error: error instanceof Error ? error.message : "Verification failed" })
-  }
 }
 
 /**
@@ -922,6 +776,12 @@ async function handleRequestPasswordReset(req, res) {
     return res.json({ ok: true, message: "If an account exists for this email, a reset link was sent." })
   } catch (err) {
     const message = err instanceof Error ? err.message : "Could not send reset email"
+    // Firebase answers EMAIL_NOT_FOUND for an unregistered address (unless its own enumeration
+    // protection is on). Passing that through as a 502 told anyone which addresses exist.
+    if (`${err?.firebaseCode ?? ""}`.startsWith("EMAIL_NOT_FOUND")) {
+      auditAuthAsync("auth", "password_reset_unknown_email", { ip, emailHint: `${normalized.slice(0, 2)}…` })
+      return res.json({ ok: true, message: "If an account exists for this email, a reset link was sent." })
+    }
     auditAuthAsync("auth", "password_reset_email_failed", {
       ip,
       emailHint: `${normalized.slice(0, 2)}…`,
@@ -969,9 +829,12 @@ async function handleCompleteDbPasswordReset(req, res) {
     const updateResult = await pool.query(
       `
         UPDATE users
-        SET password_hash = $2, auth_provider = $3, updated_at = NOW()
+        SET password_hash = $2, auth_provider = $3,
+            app_session_epoch = app_session_epoch + 1, staff_session_jti = NULL, updated_at = NOW()
         WHERE id = $1
       `,
+      // A reset is what someone does after a password leak: sessions signed in under the old
+      // password (including a stolen cookie) are revoked, as the emailed-link reset already does.
       // Setting a password is what makes an account a password account. A Google
       // customer who comes through this flow to add one must stop being told to
       // sign in with Google, and a row still labelled UNKNOWN is now answerable.
@@ -988,46 +851,6 @@ async function handleCompleteDbPasswordReset(req, res) {
   } catch (error) {
     auditAuthAsync("auth", "password_reset_complete_failure", { ip, message: error instanceof Error ? error.message : "error" })
     return res.status(400).json({ error: error instanceof Error ? error.message : "Could not reset password" })
-  }
-}
-
-/**
- * POST /api/auth/staff/set-password
- * Consumes setup JWT and writes bcrypt hash; account becomes ACTIVE.
- *
- * @type {import("express").RequestHandler}
- */
-async function handleStaffSetPassword(req, res) {
-  const ip = getClientIp(req)
-  try {
-    const auth = req.headers.authorization ?? ""
-    const token = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length) : ""
-    const { password } = req.body ?? {}
-    if (!token) return res.status(400).json({ error: "Missing setup token" })
-    if (!password || `${password}`.length < 8 || Buffer.byteLength(`${password}`) > 72) {
-      return res.status(400).json({ error: "Password must be between 8 and 72 characters" })
-    }
-    const payload = await verifyStaffSetupToken(token)
-    const hashedPassword = await bcrypt.hash(`${password}`, 12)
-    const { rowCount } = await pool.query(
-      `
-        UPDATE users
-        SET password_hash = $2, account_status = 'ACTIVE', auth_provider = $3, updated_at = NOW()
-        WHERE id = $1
-      `,
-      [payload.sub, hashedPassword, AUTH_PROVIDER_PASSWORD]
-    )
-    if (!rowCount) {
-      auditAuthAsync("auth", "staff_set_password_failure", { ip, reason: "user_not_found" })
-      return res.status(404).json({ error: "User not found" })
-    }
-    auditAuthAsync("auth", "staff_set_password_success", { ip, userId: payload.sub })
-    // The stylist just became ACTIVE, so they now belong in the cached booking roster.
-    void invalidateStylistRoster()
-    return res.json({ success: true })
-  } catch (error) {
-    auditAuthAsync("auth", "staff_set_password_failure", { ip, message: error instanceof Error ? error.message : "error" })
-    return res.status(400).json({ error: error instanceof Error ? error.message : "Could not set password" })
   }
 }
 
@@ -1062,13 +885,10 @@ router.get("/email-exists", emailExistsRateLimit, handleEmailExists)
 router.post("/login", loginRateLimit, handleAppLogin)
 router.get("/me", handleMe)
 router.post("/logout", handleLogout)
-router.post("/staff/login", staffLoginRateLimit, handleStaffLogin)
 router.post("/staff/logout", handleStaffLogout)
-router.get("/staff/me", handleStaffMe)
-router.post("/staff/verify-firebase-phone", staffFirebaseVerifyRateLimit, handleStaffVerifyFirebasePhone)
+router.get("/staff/me", requireFirebaseAuth, requireAnyAppRole(["STAFF", "RECEPTIONIST"]), (req, res) => res.json({ user: req.appUser }))
 router.post("/request-password-reset", passwordResetRequestRateLimit, handleRequestPasswordReset)
 router.post("/complete-db-password-reset", passwordResetCompleteRateLimit, handleCompleteDbPasswordReset)
-router.post("/staff/set-password", staffSetPasswordRateLimit, handleStaffSetPassword)
 router.get("/users/me", requireFirebaseAuth, handleUsersMePlaceholder)
 
 export default router

@@ -397,3 +397,75 @@ test("with the flag off, /register does not exist", async () => {
   const response = await app.post("/api/auth/register", registration())
   assert.equal(response.status, 404)
 })
+
+test("only admin can assign a verified signup and the same login opens the assigned portal", async () => {
+  const { signStaffAccessToken } = await import("../../src/lib/tokens.js")
+  const owner = await createUser({ role: "ADMIN" })
+  const { form, token } = await registerAndGetLink({ role: "STAFF" })
+  const before = await userByEmail(form.email)
+  assert.equal(before.role, "USER")
+  const adminCookie = `app_access_token=${await signStaffAccessToken(owner.id, undefined, { sessionEpoch: 0 })}`
+  async function request(path, { method = "GET", cookie = adminCookie, body } = {}) {
+    return fetch(app.base + path, {
+      method,
+      headers: { Cookie: cookie, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  }
+  const lookup = "/api/admin/staff/account?email=" + encodeURIComponent(form.email.toUpperCase())
+  const assign = role => ({ method: "POST", body: { accountId: before.id, role } })
+  assert.equal((await request(lookup, { cookie: "" })).status, 401)
+  assert.equal((await (await request(lookup)).json()).account, null)
+  assert.equal((await request("/api/admin/staff", assign("STAFF"))).status, 409)
+  assert.equal((await app.post("/api/auth/verify-email", { token })).status, 200)
+  const customerLogin = await login(form.email, form.password)
+  assert.equal(customerLogin.body.user.role, "USER")
+  const oldCookie = customerLogin.headers.getSetCookie().find(value => value.startsWith("app_access_token=")).split(";")[0]
+  assert.equal((await request("/api/admin/staff", { ...assign("STAFF"), cookie: oldCookie })).status, 403)
+  assert.equal((await (await request(lookup)).json()).account.id, before.id)
+  assert.equal((await request("/api/admin/staff", assign("ADMIN"))).status, 400)
+  assert.equal((await request("/api/admin/staff", assign("STAFF"))).status, 201)
+  assert.equal((await request("/api/auth/staff/me", { cookie: oldCookie })).status, 401)
+  const employeeLogin = await login(form.email, form.password)
+  assert.equal(employeeLogin.body.user.role, "STAFF")
+  assert.equal(employeeLogin.body.user.id, before.id)
+  const employeeCookie = employeeLogin.headers.getSetCookie().find(value => value.startsWith("app_access_token=")).split(";")[0]
+  assert.equal((await (await request("/api/auth/staff/me", { cookie: employeeCookie })).json()).user.role, "STAFF")
+  assert.equal((await request("/api/staff/queue", { cookie: employeeCookie })).status, 200)
+  assert.equal((await request("/api/reception/services", { cookie: employeeCookie })).status, 403)
+  assert.equal((await request(`/api/admin/staff/${before.id}`, { method: "PATCH", body: { role: "RECEPTIONIST" } })).status, 200)
+  const receptionLogin = await login(form.email, form.password)
+  assert.equal(receptionLogin.body.user.role, "RECEPTIONIST")
+  const receptionCookie = receptionLogin.headers.getSetCookie().find(value => value.startsWith("app_access_token=")).split(";")[0]
+  assert.equal((await request("/api/reception/services", { cookie: receptionCookie })).status, 200)
+  assert.equal((await request("/api/staff/queue", { cookie: receptionCookie })).status, 403)
+  const restoreFirebase = stubFirebase(() => ({ uid: "team-google-account", email: form.email, email_verified: true, firebase: { sign_in_provider: "google.com" } }))
+  try {
+    const headers = { Authorization: "Bearer test-team-token", "Content-Type": "application/json" }
+    const sync = await fetch(app.base + "/api/auth/session", { method: "POST", headers, body: "{}" })
+    assert.equal((await sync.json()).user.role, "RECEPTIONIST")
+    assert.equal((await fetch(app.base + "/api/reception/services", { headers })).status, 200)
+  } finally {
+    restoreFirebase()
+  }
+
+  assert.equal((await request(`/api/admin/staff/${before.id}`, { method: "DELETE" })).status, 200)
+  assert.equal((await request("/api/reception/services", { cookie: receptionCookie })).status, 401)
+  assert.equal((await login(form.email, form.password)).body.user.role, "USER")
+  for (const route of ["login", "set-password", "verify-firebase-phone"]) {
+    assert.equal((await app.post("/api/auth/staff/" + route, {})).status, 404)
+  }
+})
+
+test("an unused legacy staff invitation can register through the normal email form", async () => {
+  const legacy = await createUser({ role: "STAFF", status: "PENDING_VERIFICATION" })
+  const email = "legacy-team@customer-mail.in"
+  await pool.query("UPDATE users SET email = $2 WHERE id = $1", [legacy.id, email])
+  const { form, token } = await registerAndGetLink({ email, phone: legacy.phone })
+  const row = await userByEmail(form.email)
+  assert.equal(row.id, legacy.id)
+  assert.equal(row.role, "USER")
+  assert.equal(row.email_verified, false)
+  assert.equal((await app.post("/api/auth/verify-email", { token })).status, 200)
+  assert.equal((await login(form.email, form.password)).body.user.role, "USER")
+})

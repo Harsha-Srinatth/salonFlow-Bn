@@ -42,7 +42,7 @@ export function isValidPhoneNumber(phone) {
   return E164_RE.test(`${phone ?? ""}`)
 }
 
-/** Same rule as staff setup. bcrypt ignores everything past 72 bytes, so longer is refused. */
+/** bcrypt ignores everything past 72 bytes, so longer is refused. */
 export function isAcceptablePassword(password) {
   return `${password ?? ""}`.length >= 8 && Buffer.byteLength(`${password ?? ""}`) <= 72
 }
@@ -125,23 +125,28 @@ export async function registerCustomer({ name, email, password, phone, gender, m
   try {
     await inTransaction(async client => {
       const { rows } = await client.query(
-        `SELECT id, name, email, phone, pending_email_signup_at
+        `SELECT id, name, email, phone, pending_email_signup_at, role, account_status, password_hash, firebase_uid, email_verified
            FROM users WHERE lower(btrim(email)) = $1 OR phone = $2
           FOR UPDATE`,
         [cleanEmail, cleanPhone]
       )
       const byEmail = rows.find(row => normalizeEmailAddress(row.email) === cleanEmail) ?? null
       const byPhone = rows.find(row => row.phone === cleanPhone) ?? null
-      if (byPhone && !(byPhone.id === byEmail?.id && byEmail.pending_email_signup_at)) {
+      const legacyInvite = byEmail && byPhone?.id === byEmail.id
+        && ["STAFF", "RECEPTIONIST"].includes(byEmail.role)
+        && byEmail.account_status === "PENDING_VERIFICATION"
+        && !byEmail.password_hash && !byEmail.firebase_uid && !byEmail.email_verified
+        && !byEmail.pending_email_signup_at
+      if (byPhone && !(byPhone.id === byEmail?.id && (byEmail.pending_email_signup_at || legacyInvite))) {
         throw reject(409, "PHONE_IN_USE")
       }
-      if (byEmail?.pending_email_signup_at) {
+      if (byEmail?.pending_email_signup_at || legacyInvite) {
         // Trying again before confirming: the newest details win, and the link goes out again.
         await client.query(
           `UPDATE users SET name = $2, phone = $3, gender = $4, password_hash = $5, pending_signup_meta = $6,
-                            pending_email_signup_at = NOW(), updated_at = NOW()
+                            pending_email_signup_at = NOW(), role = 'USER', auth_provider = $7, updated_at = NOW()
             WHERE id = $1`,
-          [byEmail.id, cleanName, cleanPhone, cleanGender, passwordHash, meta]
+          [byEmail.id, cleanName, cleanPhone, cleanGender, passwordHash, meta, AUTH_PROVIDER_PASSWORD]
         )
         if (await mayEmailAccount(client, byEmail.id, ["verify_email"], config)) {
           await enqueueVerification(client, { id: byEmail.id, email: cleanEmail })

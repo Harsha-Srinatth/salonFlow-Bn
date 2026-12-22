@@ -9,7 +9,7 @@ import {
 import { ensureBookingsSchema } from "../bookings/schema-init.js"
 import { getOperationalQueueBoardController } from "../queue/controller.js"
 import { ensureQueueSchema } from "../queue/schema-init.js"
-import { requireAppRole, requireStaffSessionAuth } from "../middleware/auth.js"
+import { requireAppRole, requireFirebaseAuth } from "../middleware/auth.js"
 import { queueLiveRateLimit } from "../middleware/rate-limiters.js"
 import { publishBookingEvent } from "../realtime/socket-gateway.js"
 import { listStylistFeedback } from "../feedback/service.js"
@@ -19,7 +19,7 @@ import { getBookingById } from "../bookings/repository.js"
 const router = express.Router()
 router.param("id", rejectMalformedId)
 
-router.use(requireStaffSessionAuth, requireAppRole("STAFF"))
+router.use(requireFirebaseAuth, requireAppRole("STAFF"))
 router.use(async (_req, _res, next) => {
   try {
     await ensureBookingsSchema()

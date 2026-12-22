@@ -19,7 +19,7 @@ import { ensureMembershipSchema } from "../membership/service.js"
 import { ensureOfferSchema } from "../offers/service.js"
 import { getOperationalQueueBoardController } from "../queue/controller.js"
 import { ensureQueueSchema } from "../queue/schema-init.js"
-import { requireAppRole, requireStaffSessionAuth } from "../middleware/auth.js"
+import { requireAppRole, requireFirebaseAuth } from "../middleware/auth.js"
 import { queueLiveRateLimit, receptionBookingsCreateRateLimit, receptionBookingsListRateLimit } from "../middleware/rate-limiters.js"
 import { publishBookingEvent } from "../realtime/socket-gateway.js"
 import { publishPaymentEvent } from "../realtime/socket-gateway.js"
@@ -27,7 +27,7 @@ import { publishPaymentEvent } from "../realtime/socket-gateway.js"
 const router = express.Router()
 router.param("id", rejectMalformedId)
 
-router.use(requireStaffSessionAuth, requireAppRole("RECEPTIONIST"))
+router.use(requireFirebaseAuth, requireAppRole("RECEPTIONIST"))
 router.use(async (_req, _res, next) => {
   try {
     await ensureBookingsSchema()

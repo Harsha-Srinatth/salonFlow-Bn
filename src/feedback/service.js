@@ -99,6 +99,11 @@ function toFeedbackDto(row) {
   }
 }
 
+/** Customer-facing view: the internal note is staff-only, so it is blanked rather than sent. */
+function toCustomerFeedbackDto(row) {
+  return { ...toFeedbackDto(row), internalNote: "" }
+}
+
 export async function createCustomerFeedback({ bookingId, actorUser, rating, comment, type, tags }) {
   await ensureFeedbackSchema()
   const booking = await getBookingById(bookingId)
@@ -140,7 +145,7 @@ export async function createCustomerFeedback({ bookingId, actorUser, rating, com
         normalizeTags(tags),
       ]
     )
-    const feedback = toFeedbackDto(rows[0])
+    const feedback = toCustomerFeedbackDto(rows[0])
     notifyRole({
       role: "ADMIN",
       type: normalizedType === "COMPLAINT" ? "FEEDBACK_COMPLAINT" : "FEEDBACK_NEW",
@@ -160,10 +165,10 @@ export async function createCustomerFeedback({ bookingId, actorUser, rating, com
 export async function listCustomerFeedback(actorUser) {
   await ensureFeedbackSchema()
   const { rows } = await pool.query(
-    `SELECT * FROM feedback WHERE customer_id = $1 ORDER BY created_at DESC`,
+    `SELECT * FROM feedback WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 200`,
     [actorUser?.id ?? null]
   )
-  return rows.map(toFeedbackDto)
+  return rows.map(toCustomerFeedbackDto)
 }
 
 export async function listAdminFeedback({ status, type, rating, replied, stylistId, tag, q, sort, limit = 100, offset = 0 } = {}) {

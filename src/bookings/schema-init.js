@@ -224,6 +224,14 @@ export const ensureBookingsSchema = createSchemaEnsurer({
       ON bookings (stylist_id, starts_at)
       WHERE status IN ('PENDING', 'CONFIRMED', 'STARTED')
     `)
+    // The no-show sweep (upcoming bookings whose time has passed) and the reception "today"
+    // queue filter upcoming bookings by start time across all stylists; the composite above
+    // leads with stylist_id and the plain starts_at index covers every historic booking.
+    await client.query(`
+      CREATE INDEX IF NOT EXISTS bookings_upcoming_starts_idx
+      ON bookings (starts_at)
+      WHERE status IN ('PENDING', 'CONFIRMED')
+    `)
     await client.query(`
       CREATE INDEX IF NOT EXISTS bookings_completed_at_idx
       ON bookings (completed_at)

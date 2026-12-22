@@ -44,7 +44,8 @@ export async function initiateCancellationRefund(rowId, source = "SERVER") {
         amountPaise: Number(row.cancel_refund_paise),
         notes: { payment_ref: row.id, reason: "customer_cancellation", booking_id: row.booking_id ?? "" },
       }))
-    await pool.query(`UPDATE razorpay_payments SET cancel_refund_id = $2, cancel_refund_status = $3, updated_at = NOW() WHERE id = $1`, [
+    // Guarded on REQUESTING: a refund.processed webhook may already have marked it PROCESSED.
+    await pool.query(`UPDATE razorpay_payments SET cancel_refund_id = COALESCE(cancel_refund_id, $2), cancel_refund_status = $3, updated_at = NOW() WHERE id = $1 AND cancel_refund_status = 'REQUESTING'`, [
       row.id,
       refund.id,
       refund.status === "processed" ? "PROCESSED" : "INITIATED",
@@ -53,7 +54,7 @@ export async function initiateCancellationRefund(rowId, source = "SERVER") {
     plog("cancel_refund_initiated", { paymentRef: row.id, bookingId: row.booking_id, refundId: refund.id, amountPaise: Number(row.cancel_refund_paise), status: refund.status })
     return refund
   } catch (error) {
-    await pool.query(`UPDATE razorpay_payments SET cancel_refund_status = 'PENDING', updated_at = NOW() WHERE id = $1`, [row.id])
+    await pool.query(`UPDATE razorpay_payments SET cancel_refund_status = 'PENDING', updated_at = NOW() WHERE id = $1 AND cancel_refund_status = 'REQUESTING'`, [row.id])
     await addEvent(row.id, "CANCEL_REFUND_REQUEST_FAILED", source, { code: error?.code ?? null, status: error?.status ?? null })
     plog("cancel_refund_request_failed", { paymentRef: row.id, code: error?.code ?? null, status: error?.status ?? null })
     throw error
@@ -63,6 +64,8 @@ export async function initiateCancellationRefund(rowId, source = "SERVER") {
 /** refund.processed / refund.failed webhook for a cancellation refund. Returns true when it was ours. */
 export async function applyCancellationRefundWebhook(row, refund, eventType) {
   if (!row.cancel_refund_status || (row.cancel_refund_id && row.cancel_refund_id !== refund.id)) return false
+  // Id not saved yet (request in flight): only claim a refund we created, not a manual dashboard one.
+  if (!row.cancel_refund_id && (refund?.notes?.payment_ref !== row.id || refund?.notes?.reason !== "customer_cancellation")) return false
   if (eventType === "refund.processed") {
     await pool.query(`UPDATE razorpay_payments SET cancel_refund_id = COALESCE(cancel_refund_id, $2), cancel_refund_status = 'PROCESSED', updated_at = NOW() WHERE id = $1`, [row.id, refund.id])
     await addEvent(row.id, "CANCEL_REFUND_PROCESSED", "WEBHOOK", { refundId: refund.id })

@@ -102,6 +102,27 @@ const TRACKED_COLUMNS = {
  * @returns {Promise<boolean>} false when this notification was already processed
  */
 export async function processSesEvent(snsMessageId, event, db = pool) {
+  // The idempotency row and the suppression it triggers must commit together: if suppressing
+  // failed after the row was written, SNS's retry would find the row and skip, and the bounced
+  // address would never be suppressed. A pool gets its own transaction; a client is the caller's.
+  if (typeof db.connect === "function" && typeof db.release !== "function") {
+    const client = await db.connect()
+    try {
+      await client.query("BEGIN")
+      const applied = await applySesEvent(snsMessageId, event, client)
+      await client.query("COMMIT")
+      return applied
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {})
+      throw error
+    } finally {
+      client.release()
+    }
+  }
+  return applySesEvent(snsMessageId, event, db)
+}
+
+async function applySesEvent(snsMessageId, event, db) {
   const type = `${event?.eventType ?? event?.notificationType ?? "Unknown"}`
   const providerId = event?.mail?.messageId ?? null
   const recipients = {

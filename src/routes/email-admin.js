@@ -16,6 +16,12 @@ import { readSesAccount } from "../email/ses-provider.js"
 /** Admin view of email health and promotional campaigns. Mounted behind the ADMIN guard. */
 const router = express.Router()
 
+/**
+ * Express 4 ignores rejected promises from handlers, so a thrown "Campaign not found" (404) or
+ * "already sent" (409) would leave the request hanging. This forwards them to the error handler.
+ */
+const wrap = handler => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next)
+
 router.param("id", rejectMalformedId)
 router.use(async (_req, _res, next) => {
   try {
@@ -27,7 +33,7 @@ router.use(async (_req, _res, next) => {
 })
 
 /** Delivery and reputation at a glance. SES pauses accounts over about 10 % bounces or 0.5 % complaints. */
-router.get("/overview", async (_req, res) => {
+router.get("/overview", wrap(async (_req, res) => {
   const config = emailConfig()
   const [{ rows: stats }, { rows: suppressions }, { rows: consent }, ses] = await Promise.all([
     pool.query(`
@@ -56,30 +62,30 @@ router.get("/overview", async (_req, res) => {
     marketingConsents: consent[0].total,
     ses,
   })
-})
+}))
 
-router.get("/campaigns", async (_req, res) => {
+router.get("/campaigns", wrap(async (_req, res) => {
   res.json({ campaigns: await listCampaigns() })
-})
+}))
 
-router.post("/campaigns/audience", async (req, res) => {
+router.post("/campaigns/audience", wrap(async (req, res) => {
   res.json(await previewAudience(req.body?.audience))
-})
+}))
 
-router.post("/campaigns", async (req, res) => {
+router.post("/campaigns", wrap(async (req, res) => {
   res.status(201).json({ campaign: await createCampaign(req.body, req.appUser.id) })
-})
+}))
 
-router.post("/campaigns/:id/test", async (req, res) => {
+router.post("/campaigns/:id/test", wrap(async (req, res) => {
   res.json(await sendCampaignTest(req.params.id, req.appUser))
-})
+}))
 
-router.post("/campaigns/:id/send", async (req, res) => {
+router.post("/campaigns/:id/send", wrap(async (req, res) => {
   res.json(await sendCampaign(req.params.id))
-})
+}))
 
-router.post("/campaigns/:id/cancel", async (req, res) => {
+router.post("/campaigns/:id/cancel", wrap(async (req, res) => {
   res.json(await cancelCampaign(req.params.id))
-})
+}))
 
 export default router

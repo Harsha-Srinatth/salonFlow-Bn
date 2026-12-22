@@ -12,12 +12,17 @@ import { unsubscribeWithToken } from "../email/marketing.js"
  */
 const router = express.Router()
 
-router.post("/unsubscribe", unsubscribeRateLimit, express.urlencoded({ extended: false, limit: "1kb" }), async (req, res) => {
-  await ensureEmailSchema()
-  const fromHeaderLink = typeof req.query.token === "string" ? req.query.token : null
-  const done = await unsubscribeWithToken(fromHeaderLink ?? req.body?.token, fromHeaderLink ? "one_click" : "unsubscribe_page")
-  if (!done) return res.status(400).json({ error: "This unsubscribe link is not valid." })
-  return res.json({ ok: true })
+router.post("/unsubscribe", unsubscribeRateLimit, express.urlencoded({ extended: false, limit: "1kb" }), async (req, res, next) => {
+  // Express 4 does not catch rejected promises: forward errors, or the request would hang.
+  try {
+    await ensureEmailSchema()
+    const fromHeaderLink = typeof req.query.token === "string" ? req.query.token : null
+    const done = await unsubscribeWithToken(fromHeaderLink ?? req.body?.token, fromHeaderLink ? "one_click" : "unsubscribe_page")
+    if (!done) return res.status(400).json({ error: "This unsubscribe link is not valid." })
+    return res.json({ ok: true })
+  } catch (error) {
+    return next(error)
+  }
 })
 
 export default router

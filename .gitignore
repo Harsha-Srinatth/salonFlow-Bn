@@ -109,3 +109,4 @@ backups/
 
 # Local QA account credentials (scripts/qa-accounts.mjs)
 .qa-accounts.local.json
+.razorpay-review-account.local.txt

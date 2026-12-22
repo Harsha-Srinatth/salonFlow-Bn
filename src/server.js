@@ -6,11 +6,12 @@ import compression from "compression"
 import helmet from "helmet"
 import { createServer } from "node:http"
 
-import { tryAcquireSlot } from "./lib/redis.js"
+import { closeRedisClients, tryAcquireSlot } from "./lib/redis.js"
 import { assertProductionEnv } from "./lib/env-check.js"
 import "./lib/async-routes.js"
 import { pool } from "./lib/db-pool.js"
 import { attachRequestId } from "./middleware/request-id.js"
+import { requireAppRole, requireFirebaseAuth } from "./middleware/auth.js"
 
 import adminRoutes from "./routes/admin.js"
 import authRoutes from "./routes/auth.js"
@@ -88,12 +89,15 @@ if (process.env.FRONTEND_ORIGIN) {
     })
 }
 
-if (
-  process.env.TRUST_PROXY === "1" ||
-  process.env.TRUST_PROXY === "true"
-) {
-  app.set("trust proxy", 1)
+// TRUST_PROXY = number of proxy hops in front of the app ("1"/"true" = one load balancer,
+// "2" = CDN + LB). Trusting more hops than exist lets a client spoof X-Forwarded-For and dodge
+// per-IP rate limits; trusting fewer makes every client share the proxy's IP.
+{
+  const trustProxy = `${process.env.TRUST_PROXY ?? ""}`.trim().toLowerCase()
+  if (trustProxy === "true") app.set("trust proxy", 1)
+  else if (/^[1-9]\d?$/.test(trustProxy)) app.set("trust proxy", Number(trustProxy))
 }
+app.disable("x-powered-by")
 
 app.use(
   helmet({
@@ -150,10 +154,26 @@ app.post("/api/payments/razorpay/webhook", express.raw({ type: "*/*", limit: "25
 // SNS posts JSON as text/plain, and its signature covers fields inside that JSON.
 app.post("/api/webhooks/ses", express.text({ type: "*/*", limit: "256kb" }), attachRequestId, sesWebhookHandler)
 
-app.use("/api/admin/services/upload-image", express.json({ limit: "12mb" }))
+// Only a signed-in ADMIN may make the server buffer and parse a 12 MB body: authenticate first,
+// then parse. (The admin router re-checks the same credentials; cookie-parser and the global
+// JSON parser below both skip work that has already been done.) Anyone else is refused before a
+// byte of the body is read, and other paths keep the small cap.
+app.use(
+  "/api/admin/services/upload-image",
+  cookieParser(),
+  requireFirebaseAuth,
+  requireAppRole("ADMIN"),
+  express.json({ limit: "12mb" })
+)
 app.use(express.json({ limit: "256kb" }))
 app.use(cookieParser())
 app.use(attachRequestId)
+
+// While draining, ask keep-alive clients (and the LB) to open their next request elsewhere.
+app.use((_req, res, next) => {
+  if (shuttingDown) res.setHeader("Connection", "close")
+  next()
+})
 
 app.get("/health", (_req, res) => {
   res.status(200).json({
@@ -237,6 +257,21 @@ process.on("uncaughtException", error => {
 
 const httpServer = createServer(app)
 
+function intFromEnv(name, fallback) {
+  const value = Number(process.env[name])
+  return Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+// Load balancers (ALB default idle timeout 60s) reuse upstream keep-alive sockets. If Node closes
+// an idle socket first (its default is 5s), the LB can send a request down a socket that is being
+// torn down and the client sees a sporadic 502. Keep Node's idle timeout above the LB's, and
+// headersTimeout above keepAliveTimeout (Node requirement for the two to interact correctly).
+httpServer.keepAliveTimeout = intFromEnv("HTTP_KEEP_ALIVE_TIMEOUT_MS", 65_000)
+httpServer.headersTimeout = Math.max(intFromEnv("HTTP_HEADERS_TIMEOUT_MS", 66_000), httpServer.keepAliveTimeout + 1000)
+// Upper bound for receiving a whole request (slow-loris protection). Does not limit how long a
+// handler may run, and does not apply to upgraded WebSocket connections.
+httpServer.requestTimeout = intFromEnv("HTTP_REQUEST_TIMEOUT_MS", 120_000)
+
 const io = await initSocketGateway(httpServer, {
   corsOrigin(origin, callback) {
     if (!origin) {
@@ -262,13 +297,28 @@ async function shutdown(signal) {
   if (shuttingDown) return
   shuttingDown = true
   console.log("shutdown_start", { signal })
-  setTimeout(() => process.exit(1), Number(process.env.SHUTDOWN_TIMEOUT_MS ?? 10_000)).unref()
+  const shutdownTimeoutMs = intFromEnv("SHUTDOWN_TIMEOUT_MS", 10_000)
+  setTimeout(() => {
+    console.error("shutdown_timeout", { shutdownTimeoutMs })
+    process.exit(1)
+  }, shutdownTimeoutMs).unref()
+  // No new sweep ticks: they would grab pool connections that are about to be closed.
+  for (const timer of backgroundTimers) clearInterval(timer)
   try {
-    await new Promise(resolve => io.close(resolve)) // also closes the underlying HTTP server
+    // Idle keep-alive sockets would otherwise hold server.close() open until they time out (65s).
+    // Busy ones finish their current request (and get `Connection: close` above); anything still
+    // open shortly before the hard deadline is cut so pool/redis cleanup still gets to run.
+    const closed = new Promise(resolve => io.close(() => resolve())) // also closes the HTTP server
+    httpServer.closeIdleConnections?.()
+    const idleSweep = setInterval(() => httpServer.closeIdleConnections?.(), 1000)
+    const forceClose = setTimeout(() => httpServer.closeAllConnections?.(), Math.max(1000, shutdownTimeoutMs - 3000))
+    await closed
+    clearInterval(idleSweep)
+    clearTimeout(forceClose)
     // Let an in-flight SMS send finish and record its result before the pool closes.
     await stopSmsReminders().catch(error => console.error("sms_stop_failed", error))
     await stopEmailService().catch(error => console.error("email_stop_failed", error))
-    await pool.end()
+    await Promise.allSettled([pool.end(), closeRedisClients()])
     console.log("shutdown_complete")
     process.exit(0)
   } catch (error) {
@@ -278,6 +328,16 @@ async function shutdown(signal) {
 }
 process.on("SIGTERM", () => void shutdown("SIGTERM"))
 process.on("SIGINT", () => void shutdown("SIGINT"))
+
+/** Every recurring background job, so shutdown can stop them before the pool closes. */
+const backgroundTimers = []
+function every(intervalMs, task) {
+  const timer = setInterval(() => {
+    if (!shuttingDown) task()
+  }, intervalMs)
+  backgroundTimers.push(timer)
+  return timer
+}
 
 const autoCompleteIntervalMs = Number(
   process.env.BOOKING_AUTO_COMPLETE_INTERVAL_MS ?? 60000
@@ -310,7 +370,7 @@ async function runBookingSweeps(label) {
   }
 }
 
-setInterval(() => void runBookingSweeps("tick"), autoCompleteIntervalMs)
+every(autoCompleteIntervalMs, () => void runBookingSweeps("tick"))
 void runBookingSweeps("startup")
 
 // Live queue (SRS 4.7). Both workers are safe to run on every instance: the
@@ -358,7 +418,7 @@ if (isRazorpayConfigured()) {
   // avoids N instances asking Razorpay the same thing.
   const razorpaySweepIntervalMs = Number(process.env.RAZORPAY_SWEEP_INTERVAL_MS ?? 60_000)
   let razorpaySweepRunning = false
-  setInterval(async () => {
+  every(razorpaySweepIntervalMs, async () => {
     if (razorpaySweepRunning || shuttingDown) return
     razorpaySweepRunning = true
     try {
@@ -369,20 +429,20 @@ if (isRazorpayConfigured()) {
     } finally {
       razorpaySweepRunning = false
     }
-  }, razorpaySweepIntervalMs)
+  })
 }
 
-setInterval(() => {
+every(broadcastIntervalMs, () => {
   void broadcastQueueSnapshot({ publish: publishQueueSnapshotEvent }).catch((error) => {
     console.error("queue_snapshot_broadcast_failed", error)
   })
-}, broadcastIntervalMs)
+})
 
-setInterval(() => {
+every(reminderSweepIntervalMs, () => {
   void runQueueReminderSweep().catch((error) => {
     console.error("queue_reminder_sweep_failed", error)
   })
-}, reminderSweepIntervalMs)
+})
 
 // Referral settlement: clears the cooling period, re-checks for abuse, and pays
 // out approved rewards. Fleet-safe without a lock — every state change is a
@@ -390,11 +450,11 @@ setInterval(() => {
 // instance running the same tick simply matches no rows.
 const referralSweepIntervalMs = Number(process.env.REFERRAL_SETTLEMENT_INTERVAL_MS ?? 5 * 60 * 1000)
 
-setInterval(() => {
+every(referralSweepIntervalMs, () => {
   void runReferralSettlementSweep().catch((error) => {
     console.error("referral_settlement_sweep_failed", error)
   })
-}, referralSweepIntervalMs)
+})
 
 void runReferralSettlementSweep().catch((error) => {
   console.error("referral_settlement_startup_failed", error)

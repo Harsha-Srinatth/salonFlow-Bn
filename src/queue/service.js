@@ -18,6 +18,7 @@ import {
   loadActiveStylistRoster,
   loadServiceDurationStats,
   pruneQueueReminders,
+  releaseQueueReminder,
 } from "./repository.js"
 import { ownerEmailHash, ownerPhoneHash } from "./tickets.js"
 
@@ -319,8 +320,9 @@ export async function runQueueReminderSweep({ now = Date.now() } = {}) {
 
   let sent = 0
   for (const entry of due) {
+    let claimed = false
     try {
-      const claimed = await claimQueueReminder({
+      claimed = await claimQueueReminder({
         bookingId: entry.id,
         kind: QUEUE_REMINDER_KIND,
         userId: entry.createdBy,
@@ -339,6 +341,9 @@ export async function runQueueReminderSweep({ now = Date.now() } = {}) {
       sent += 1
     } catch (error) {
       // One customer's reminder failing must not stop the rest of the sweep.
+      if (claimed) {
+        await releaseQueueReminder({ bookingId: entry.id, kind: QUEUE_REMINDER_KIND }).catch(() => {})
+      }
       console.error("queue_reminder_failed", {
         bookingId: entry.id,
         message: error instanceof Error ? error.message : error,

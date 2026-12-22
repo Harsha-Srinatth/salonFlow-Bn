@@ -216,15 +216,25 @@ router.post("/bookings/:id/feedback", async (req, res) => {
 })
 
 /** GET/PATCH /api/customer/email-preferences: promotional emails and booking updates, kept separate. */
-router.get("/email-preferences", async (req, res) => {
-  await ensureEmailSchema()
-  res.json({ preferences: await getEmailPreferences(req.appUser.id) })
+// Express 4 does not route async rejections to the error handler; without the
+// try/catch a DB error left the request hanging.
+router.get("/email-preferences", async (req, res, next) => {
+  try {
+    await ensureEmailSchema()
+    return res.json({ preferences: await getEmailPreferences(req.appUser.id) })
+  } catch (error) {
+    return next(error)
+  }
 })
 
-router.patch("/email-preferences", async (req, res) => {
-  await ensureEmailSchema()
-  const { marketingEmails, bookingEmails } = req.body ?? {}
-  res.json({ preferences: await updateEmailPreferences(req.appUser.id, { marketingEmails, bookingEmails }) })
+router.patch("/email-preferences", async (req, res, next) => {
+  try {
+    await ensureEmailSchema()
+    const { marketingEmails, bookingEmails } = req.body ?? {}
+    return res.json({ preferences: await updateEmailPreferences(req.appUser.id, { marketingEmails, bookingEmails }) })
+  } catch (error) {
+    return next(error)
+  }
 })
 
 /**

@@ -9,7 +9,7 @@ import { smsConfig, validateSmsConfig } from "../sms/config.js"
  * cookie for any user id. Better to refuse to start than to start insecure.
  * Outside production nothing is enforced, so local development stays zero-config.
  */
-const PLACEHOLDERS = new Set(["staff-access-dev-secret", "staff-setup-dev-secret", "changeme", "secret", "sahasra-development-queue-secret"])
+const PLACEHOLDERS = new Set(["staff-access-dev-secret", "changeme", "secret", "sahasra-development-queue-secret"])
 
 export function assertProductionEnv(env = process.env) {
   if (env.NODE_ENV !== "production") return
@@ -21,11 +21,9 @@ export function assertProductionEnv(env = process.env) {
   }
   need("DATABASE_URL")
   need("FRONTEND_ORIGIN")
-  for (const name of ["STAFF_ACCESS_SECRET", "STAFF_SETUP_SECRET"]) {
-    const value = need(name)
-    if (value && (value.length < 32 || PLACEHOLDERS.has(value))) {
-      problems.push(`${name} must be a random value of at least 32 characters`)
-    }
+  const accessSecret = need("STAFF_ACCESS_SECRET")
+  if (accessSecret && (accessSecret.length < 32 || PLACEHOLDERS.has(accessSecret))) {
+    problems.push("STAFF_ACCESS_SECRET must be a random value of at least 32 characters")
   }
   if (`${env.RAZORPAY_KEY_ID ?? ""}`.trim()) {
     if (!`${env.RAZORPAY_KEY_SECRET ?? ""}`.trim()) problems.push("RAZORPAY_KEY_SECRET is not set")
@@ -33,9 +31,6 @@ export function assertProductionEnv(env = process.env) {
     if (`${env.RAZORPAY_KEY_ID}`.startsWith("rzp_test_")) {
       console.warn("env_check_warning", { message: "RAZORPAY_KEY_ID is a TEST key: no real money will move." })
     }
-  }
-  if (`${env.STAFF_ACCESS_SECRET ?? ""}` && env.STAFF_ACCESS_SECRET === env.STAFF_SETUP_SECRET) {
-    problems.push("STAFF_ACCESS_SECRET and STAFF_SETUP_SECRET must differ")
   }
   if (!`${env.QUEUE_TICKET_SECRET ?? env.JWT_SECRET ?? ""}`.trim()) {
     problems.push("QUEUE_TICKET_SECRET (or JWT_SECRET) is not set")
@@ -55,6 +50,23 @@ export function assertProductionEnv(env = process.env) {
       message: "TRUST_PROXY is unset: behind a load balancer every client will share one IP for rate limiting.",
     })
   }
+  if (!`${env.REDIS_URL ?? ""}`.trim()) {
+    console.warn("env_check_warning", {
+      message: "REDIS_URL is unset: run a single instance only (socket events, cache invalidation, rate limits and sweep locks are per-process).",
+    })
+  }
+  // Numeric tuning knobs: a typo (e.g. "10s") would otherwise silently fall back to a default
+  // or, for PORT, bind somewhere unexpected.
+  for (const name of [
+    "PORT", "DB_POOL_MAX", "DB_CONNECTION_TIMEOUT_MS", "DB_IDLE_TIMEOUT_MS", "DB_STATEMENT_TIMEOUT_MS",
+    "DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", "DB_MAX_LIFETIME_SECONDS", "DB_SLOW_QUERY_MS",
+    "HTTP_KEEP_ALIVE_TIMEOUT_MS", "HTTP_HEADERS_TIMEOUT_MS", "HTTP_REQUEST_TIMEOUT_MS", "SHUTDOWN_TIMEOUT_MS",
+    "REDIS_CONNECT_TIMEOUT_MS", "REDIS_COMMAND_TIMEOUT_MS",
+  ]) {
+    const raw = `${env[name] ?? ""}`.trim()
+    if (raw && !(Number.isFinite(Number(raw)) && Number(raw) >= 0)) problems.push(`${name} must be a non-negative number (got "${raw}")`)
+  }
+  if (`${env.DB_POOL_MAX ?? ""}`.trim() && Number(env.DB_POOL_MAX) < 1) problems.push("DB_POOL_MAX must be at least 1")
   // SMS is optional, but once SMS_ENABLED=true it must be complete: a half-set
   // configuration would accept bookings and silently never send their reminders.
   problems.push(...validateSmsConfig(smsConfig(env)))

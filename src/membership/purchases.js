@@ -195,6 +195,11 @@ export async function handleMembershipGatewayPayment({ gp, source }) {
     const row = await getPurchaseByOrder(gp.order_id)
     if (!row) return { result: "UNKNOWN_ORDER" }
     if (gp.amount !== Number(row.amount_paise) || gp.currency !== "INR") return markMismatch(row, gp)
+    // Already paid (or refunded) by another payment: do not capture a second one; Razorpay voids it.
+    if ((row.status === "PAID" || row.status === "REFUNDED") && row.razorpay_payment_id !== gp.id) {
+      mlog("duplicate_authorization_skipped", { purchaseRef: row.id, orderId: gp.order_id, paymentId: gp.id, source })
+      return { result: "ALREADY_PAID" }
+    }
     try {
       const captured = pickGatewayPayment(await razorpay.capturePayment({ paymentId: gp.id, amountPaise: Number(row.amount_paise) }))
       if (captured.status === "captured") return settleMembership({ gp: captured, source })

@@ -162,6 +162,16 @@ export async function claimQueueReminder({ bookingId, kind, userId }) {
 }
 
 /**
+ * Give a claim back when the notification it guarded could not be sent, so the
+ * next sweep retries instead of the customer silently never being reminded.
+ *
+ * @param {{ bookingId: string, kind: string }} params
+ */
+export async function releaseQueueReminder({ bookingId, kind }) {
+  await pool.query(`DELETE FROM queue_reminders WHERE booking_id = $1 AND kind = $2`, [bookingId, kind])
+}
+
+/**
  * @param {{ retentionDays: number }} params
  * @returns {Promise<number>} rows removed
  */

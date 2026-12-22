@@ -71,6 +71,9 @@ export const ensureLoyaltySchema = createSchemaEnsurer({
     await client.query(`ALTER TABLE referrals ADD COLUMN IF NOT EXISTS risk_signals JSONB NOT NULL DEFAULT '[]'::jsonb`)
     await client.query(`CREATE INDEX IF NOT EXISTS referrals_referrer_idx ON referrals(referrer_id)`)
     await client.query(`CREATE INDEX IF NOT EXISTS referrals_status_idx ON referrals(status)`)
+    // Hot lookup on every booking completion (rewardReferralIfEligible). Same
+    // name as the Drizzle declaration so the two never create duplicates.
+    await client.query(`CREATE INDEX IF NOT EXISTS referrals_referred_user_id_idx ON referrals(referred_user_id)`)
     // The settlement sweep scans for work by status + due time on every tick.
     await client.query(
       `CREATE INDEX IF NOT EXISTS referrals_settlement_idx ON referrals(status, cooling_until) WHERE status IN ('COOLING', 'APPROVED')`
@@ -412,8 +415,16 @@ export async function getOrCreateReferralCode(userId) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const code = generateReferralCode()
     try {
-      await pool.query(`UPDATE users SET referral_code = $2 WHERE id = $1`, [userId, code])
-      return code
+      // Only set when still empty: two concurrent first loads used to each write
+      // a code, so the code returned (and shared) by one was overwritten by the other.
+      const { rows: updated } = await pool.query(
+        `UPDATE users SET referral_code = $2 WHERE id = $1 AND referral_code IS NULL RETURNING referral_code`,
+        [userId, code]
+      )
+      if (updated[0]?.referral_code) return updated[0].referral_code
+      const { rows: current } = await pool.query(`SELECT referral_code FROM users WHERE id = $1`, [userId])
+      if (current[0]?.referral_code) return current[0].referral_code
+      throw Object.assign(new Error("Account not found"), { code: "NOT_FOUND" })
     } catch (error) {
       if (error?.code !== "23505") throw error
     }
@@ -546,18 +557,23 @@ export async function rewardReferralIfEligible({ userId }) {
   const risk = await rescoreReferral(referral, settings)
 
   if (risk.verdict === REFERRAL_VERDICTS.REJECT) {
-    await withTransaction(async client => {
-      await client.query(
+    // Conditional on PENDING: this runs from more than one booking-completion
+    // path, and a concurrent call may already have moved the referral on.
+    const transitioned = await withTransaction(async client => {
+      const { rowCount } = await client.query(
         `
           UPDATE referrals
           SET status = 'REJECTED', first_action_at = NOW(), rejected_reason = $2,
               risk_score = $3, risk_signals = $4::jsonb, updated_at = NOW()
-          WHERE id = $1
+          WHERE id = $1 AND status = 'PENDING'
         `,
         [referral.id, risk.reason, risk.score, JSON.stringify(risk.signals)]
       )
+      if (!rowCount) return false
       await reverseReferralWalletEntries(client, referral.id)
+      return true
     })
+    if (!transitioned) return null
     auditReferralDecision("referral_rejected_on_first_action", { referralId: referral.id, risk })
     notifyUser({
       userId: referral.referrer_id,
@@ -570,8 +586,10 @@ export async function rewardReferralIfEligible({ userId }) {
   }
 
   const coolingHours = Math.max(0, Number(settings.coolingHours) || 0)
-  await withTransaction(async client => {
-    await client.query(
+  const accrued = await withTransaction(async client => {
+    // Only the call that flips PENDING -> COOLING writes the ledger entries; a
+    // concurrent/duplicate completion event must not accrue the reward twice.
+    const { rowCount } = await client.query(
       `
         UPDATE referrals
         SET status = 'COOLING',
@@ -582,7 +600,7 @@ export async function rewardReferralIfEligible({ userId }) {
             risk_score = $5,
             risk_signals = $6::jsonb,
             updated_at = NOW()
-        WHERE id = $1
+        WHERE id = $1 AND status = 'PENDING'
       `,
       [
         referral.id,
@@ -593,6 +611,7 @@ export async function rewardReferralIfEligible({ userId }) {
         JSON.stringify(risk.signals),
       ]
     )
+    if (!rowCount) return false
     await client.query(
       `INSERT INTO wallet_transactions (id, user_id, type, source, status, amount, referral_id, description) VALUES ($1,$2,'CREDIT','REFERRAL','PENDING',$3,$4,$5)`,
       [uuid(), referral.referrer_id, settings.referrerRewardPoints, referral.id, "Referral reward — your friend completed their first visit"]
@@ -601,7 +620,9 @@ export async function rewardReferralIfEligible({ userId }) {
       `INSERT INTO wallet_transactions (id, user_id, type, source, status, amount, referral_id, description) VALUES ($1,$2,'CREDIT','REFERRAL','PENDING',$3,$4,$5)`,
       [uuid(), referral.referred_user_id, settings.referredWelcomePoints, referral.id, "Welcome bonus for joining via referral"]
     )
+    return true
   })
+  if (!accrued) return null
 
   const readyPhrase = coolingHours > 0 ? `in about ${coolingHours} hour${coolingHours === 1 ? "" : "s"}` : "shortly"
   notifyUser({
@@ -924,6 +945,18 @@ export async function getCustomerLoyaltyOverview(userId) {
       JOIN users u ON u.id = r.referred_user_id
       WHERE r.referrer_id = $1
       ORDER BY r.created_at DESC
+      LIMIT 200
+    `,
+    [userId]
+  )
+  // Totals come from the table, not the (capped) list above.
+  const { rows: countRows } = await pool.query(
+    `
+      SELECT COUNT(*)::INT AS total,
+             COUNT(*) FILTER (WHERE status = 'REWARDED')::INT AS rewarded,
+             COUNT(*) FILTER (WHERE status IN ('PENDING', 'FIRST_ACTION_DONE', 'COOLING', 'APPROVED'))::INT AS pending
+      FROM referrals
+      WHERE referrer_id = $1
     `,
     [userId]
   )
@@ -946,10 +979,9 @@ export async function getCustomerLoyaltyOverview(userId) {
     pendingCredit: Number(pendingRows[0]?.pending ?? 0),
     coolingHours: settings.coolingHours,
     referrals,
-    totalReferred: referrals.length,
-    totalRewarded: referrals.filter(item => item.status === "REWARDED").length,
-    totalPending: referrals.filter(item => ["PENDING", "FIRST_ACTION_DONE", "COOLING", "APPROVED"].includes(item.status))
-      .length,
+    totalReferred: Number(countRows[0]?.total ?? referrals.length),
+    totalRewarded: Number(countRows[0]?.rewarded ?? 0),
+    totalPending: Number(countRows[0]?.pending ?? 0),
     transactions: txRows.map(toWalletTxDto),
     isFirstTimeCustomer: firstTime,
     firstBookingDiscountPercent: settings.firstBookingDiscountPercent,

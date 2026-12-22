@@ -22,6 +22,7 @@ const PAGE_DEFAULT = 40
 const PAGE_MAX = 100
 const PREVIEW_CHARS = 140
 const MESSAGES_PER_MINUTE = 30
+const MAX_SEQ = 2_147_483_647
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export class SupportError extends Error {
@@ -211,7 +212,8 @@ async function listMessages(conversationId, { before, limit } = {}) {
   const max = Math.min(Math.max(Number(limit) || PAGE_DEFAULT, 1), PAGE_MAX)
   const values = [conversationId, max + 1]
   let where = ""
-  if (before != null && Number.isInteger(Number(before))) {
+  // seq is INT4: anything outside 0..2^31-1 would make Postgres throw (a 500), and "" is not a cursor.
+  if (before != null && `${before}`.trim() !== "" && Number.isInteger(Number(before)) && Number(before) >= 0 && Number(before) <= MAX_SEQ) {
     values.push(Number(before))
     where = `AND seq < $3`
   }
@@ -271,7 +273,7 @@ export async function sendAsCustomer({ customer, body, clientMessageId }) {
 export async function markCustomerRead({ customerId, upToSeq }) {
   await ensureSupportSchema()
   const seq = Number(upToSeq)
-  if (!Number.isInteger(seq) || seq < 0) throw new SupportError(400, "invalid_seq", "upToSeq must be a non-negative integer")
+  if (!Number.isInteger(seq) || seq < 0 || seq > MAX_SEQ) throw new SupportError(400, "invalid_seq", "upToSeq must be a non-negative integer")
   const { rows } = await pool.query(
     `UPDATE support_conversations SET customer_last_read_seq = GREATEST(customer_last_read_seq, LEAST($2, last_message_seq))
       WHERE customer_id = $1 RETURNING *`,
@@ -381,7 +383,7 @@ export async function markSalonRead({ conversationId, upToSeq }) {
   await ensureSupportSchema()
   requireUuid(conversationId)
   const seq = Number(upToSeq)
-  if (!Number.isInteger(seq) || seq < 0) throw new SupportError(400, "invalid_seq", "upToSeq must be a non-negative integer")
+  if (!Number.isInteger(seq) || seq < 0 || seq > MAX_SEQ) throw new SupportError(400, "invalid_seq", "upToSeq must be a non-negative integer")
   const { rows } = await pool.query(
     `UPDATE support_conversations SET salon_last_read_seq = GREATEST(salon_last_read_seq, LEAST($2, last_message_seq))
       WHERE id = $1 RETURNING *`,

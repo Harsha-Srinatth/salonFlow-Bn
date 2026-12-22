@@ -28,18 +28,29 @@ export function canTransitionBookingStatus(currentStatus, nextStatus) {
   )
 }
 
+const ISO_DATE_FILTER = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}(:?\d{2})?)?)?$/
+
+/** A from/to filter that Postgres can parse as a timestamptz, or "" (no filter). */
+export function validDateFilter(value) {
+  const text = `${value ?? ""}`.trim()
+  if (!text || !ISO_DATE_FILTER.test(text)) return ""
+  return Number.isNaN(new Date(text).getTime()) ? "" : text
+}
+
 const BOOKING_LIST_SORTS = new Set(["starts_asc", "latest", "proximity"])
 
 export function sanitizeBookingFilters(query) {
   const limitRaw = Number(query.limit ?? 25)
   const offsetRaw = Number(query.offset ?? 0)
-  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 100) : 25
-  const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0
+  // Whole numbers only: Postgres rejects "2.5" as a LIMIT/OFFSET and the request failed.
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 100) : 25
+  const offset = Number.isFinite(offsetRaw) ? Math.max(Math.trunc(offsetRaw), 0) : 0
   const status = normalizeBookingStatus(query.status)
   const statuses = resolveBookingListStatuses(status)
-  const search = `${query.search ?? ""}`.trim()
-  const from = `${query.from ?? ""}`.trim()
-  const to = `${query.to ?? ""}`.trim()
+  const search = `${query.search ?? ""}`.trim().slice(0, 100)
+  // An unparseable date used to reach Postgres as a timestamptz cast and fail the request.
+  const from = validDateFilter(query.from)
+  const to = validDateFilter(query.to)
   const sortRaw = `${query.sort ?? ""}`.trim().toLowerCase()
   const sort = BOOKING_LIST_SORTS.has(sortRaw) ? sortRaw : "starts_asc"
   return {

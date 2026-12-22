@@ -69,9 +69,31 @@ function sendPayload(req, res, statusCode, value) {
   return res.status(statusCode).json({ encrypted })
 }
 
+/**
+ * Express 4 does not catch a rejected async handler: the request just hung until the client
+ * timed out. Every read-only controller below goes through this so a failure answers 500.
+ */
+function sendInternalError(req, res, label, error) {
+  console.error(label, error)
+  if (res.headersSent) return undefined
+  return sendPayload(req, res, 500, { error: "Internal server error" })
+}
+
+/** Whole number from a query param, clamped; NaN/garbage falls back to `fallback`. */
+function clampInt(value, fallback, min, max) {
+  const n = Math.trunc(Number(value ?? fallback))
+  return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : fallback
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 export async function listBookingsController(req, res) {
-  const result = await listAdminBookings(req.query)
-  return sendPayload(req, res, 200, result)
+  try {
+    const result = await listAdminBookings(req.query)
+    return sendPayload(req, res, 200, result)
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to list bookings", error)
+  }
 }
 
 export async function updateBookingStatusController(req, res, { publishEvent, publishPaymentEvent }) {
@@ -117,15 +139,23 @@ export async function createReceptionBookingController(req, res, { publishEvent,
 }
 
 export async function listReceptionStylistsController(req, res) {
-  const stylists = await listReceptionBookingStylists()
-  return sendPayload(req, res, 200, { stylists })
+  try {
+    const stylists = await listReceptionBookingStylists()
+    return sendPayload(req, res, 200, { stylists })
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to list reception stylists", error)
+  }
 }
 
 export async function lookupReceptionCustomerController(req, res) {
-  const customerEmail = `${req.query.email ?? ""}`.trim()
-  const customerPhone = `${req.query.phone ?? ""}`.trim()
-  const result = await lookupReceptionCustomer({ customerEmail, customerPhone })
-  return sendPayload(req, res, 200, result)
+  try {
+    const customerEmail = `${req.query.email ?? ""}`.trim()
+    const customerPhone = `${req.query.phone ?? ""}`.trim()
+    const result = await lookupReceptionCustomer({ customerEmail, customerPhone })
+    return sendPayload(req, res, 200, result)
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to look up reception customer", error)
+  }
 }
 
 export async function listReceptionOffersController(req, res) {
@@ -147,16 +177,21 @@ export async function listReceptionOffersController(req, res) {
 }
 
 export async function listCustomerBookingsController(req, res, { publishEvent } = {}) {
-  const limit = Math.min(Math.max(Number(req.query.limit ?? 50), 1), 100)
-  const offset = Math.max(Number(req.query.offset ?? 0), 0)
-  const result = await listCustomerBookings({
-    customerEmail: req.appUser.email,
-    customerPhone: req.appUser.phone,
-    limit,
-    offset,
-    publishEvent,
-  })
-  return sendPayload(req, res, 200, result)
+  try {
+    // `?limit=abc` used to become NaN and fail the query.
+    const limit = clampInt(req.query.limit, 50, 1, 100)
+    const offset = clampInt(req.query.offset, 0, 0, Number.MAX_SAFE_INTEGER)
+    const result = await listCustomerBookings({
+      customerEmail: req.appUser.email,
+      customerPhone: req.appUser.phone,
+      limit,
+      offset,
+      publishEvent,
+    })
+    return sendPayload(req, res, 200, result)
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to list customer bookings", error)
+  }
 }
 
 export async function createCustomerBookingController(req, res, { publishEvent, publishPaymentEvent } = {}) {
@@ -233,13 +268,21 @@ export async function removeCustomerBookingFromHistoryController(req, res, { pub
 }
 
 export async function listBookableServicesController(req, res) {
-  const services = await listBookableServices()
-  return sendPayload(req, res, 200, { services })
+  try {
+    const services = await listBookableServices()
+    return sendPayload(req, res, 200, { services })
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to list bookable services", error)
+  }
 }
 
 export async function listAdminServicesController(req, res) {
-  const services = await listAdminServices()
-  return sendPayload(req, res, 200, { services })
+  try {
+    const services = await listAdminServices()
+    return sendPayload(req, res, 200, { services })
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to list admin services", error)
+  }
 }
 
 export async function listRecommendedStylistsController(req, res) {
@@ -252,13 +295,25 @@ export async function listRecommendedStylistsController(req, res) {
   if (!serviceIds.length || !startsAt) {
     return sendPayload(req, res, 400, { error: "serviceIds and startsAt are required" })
   }
-  const stylists = await listRecommendedStylists({
-    serviceIds,
-    startsAt,
-    durationMinutes,
-    customerGender: resolveBookingCustomerGender(req),
-  })
-  return sendPayload(req, res, 200, { stylists: stylists.map(item => ({ id: item.id, name: item.name })) })
+  // Each of these reaches a uuid / timestamptz / int cast; a bad value failed the query.
+  if (serviceIds.length > 50 || !serviceIds.every(id => UUID_PATTERN.test(id))) {
+    return sendPayload(req, res, 400, { error: "serviceIds are not valid" })
+  }
+  if (Number.isNaN(new Date(startsAt).getTime())) return sendPayload(req, res, 400, { error: "startsAt is not a valid time" })
+  if (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > 1440) {
+    return sendPayload(req, res, 400, { error: "durationMinutes must be a whole number of minutes" })
+  }
+  try {
+    const stylists = await listRecommendedStylists({
+      serviceIds,
+      startsAt: new Date(startsAt).toISOString(),
+      durationMinutes,
+      customerGender: resolveBookingCustomerGender(req),
+    })
+    return sendPayload(req, res, 200, { stylists: stylists.map(item => ({ id: item.id, name: item.name })) })
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to list recommended stylists", error)
+  }
 }
 
 export async function listAvailableSlotsController(req, res) {
@@ -318,13 +373,17 @@ export async function createStaffLeaveController(req, res) {
 }
 
 export async function listQueueController(req, res, { publishEvent } = {}) {
-  const queue = await listRoleQueue({
-    role: req.appUser.role,
-    userId: req.appUser.id,
-    limit: Math.min(Math.max(Number(req.query.limit ?? 100), 1), 200),
-    publishEvent,
-  })
-  return sendPayload(req, res, 200, { queue })
+  try {
+    const queue = await listRoleQueue({
+      role: req.appUser.role,
+      userId: req.appUser.id,
+      limit: clampInt(req.query.limit, 100, 1, 200),
+      publishEvent,
+    })
+    return sendPayload(req, res, 200, { queue })
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to list queue", error)
+  }
 }
 
 export async function updateReceptionBookingController(req, res, { publishEvent, publishPaymentEvent }) {
@@ -410,8 +469,12 @@ export async function completeStylistBookingController(req, res, { publishEvent 
 }
 
 export async function getPayrollPolicyController(req, res) {
-  const policy = await getAdminPayrollPolicy()
-  return sendPayload(req, res, 200, { policy })
+  try {
+    const policy = await getAdminPayrollPolicy()
+    return sendPayload(req, res, 200, { policy })
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to load payroll policy", error)
+  }
 }
 
 export async function updatePayrollPolicyController(req, res) {
@@ -465,8 +528,12 @@ export async function getAdminRevenueReportController(req, res) {
   const to = `${req.query.to ?? ""}`.trim()
   const limit = Number(req.query.limit ?? 100)
   const offset = Number(req.query.offset ?? 0)
-  const report = await getAdminRevenueReport({ month, paymentMode, from, to, limit, offset })
-  return sendPayload(req, res, 200, report)
+  try {
+    const report = await getAdminRevenueReport({ month, paymentMode, from, to, limit, offset })
+    return sendPayload(req, res, 200, report)
+  } catch (error) {
+    return sendInternalError(req, res, "Failed to load revenue report", error)
+  }
 }
 
 export async function updateAdminServiceDiscountsController(req, res, { publishServiceEvent } = {}) {

@@ -1,3 +1,4 @@
+import { disconnectUserSockets } from "../realtime/socket-gateway.js"
 import express from "express"
 import { v4 as uuid } from "uuid"
 import {
@@ -488,88 +489,49 @@ router.get("/staff", async (_req, res) => {
   res.json({ staff })
 })
 
+router.get("/staff/account", async (req, res) => {
+  const email = normalizeStaffEmail(req.query.email)
+  if (!STAFF_EMAIL_PATTERN.test(email) || email.length > 254) return res.status(400).json({ error: "Enter the account's full email address." })
+  const { rows } = await pool.query(
+    "SELECT id, name, email FROM users WHERE lower(btrim(email)) = $1 AND role = 'USER' AND account_status = 'ACTIVE' AND email_verified IS TRUE LIMIT 2",
+    [email]
+  )
+  return res.json({ account: rows.length === 1 ? rows[0] : null })
+})
+
 router.post("/staff", async (req, res) => {
-  const { name, role } = req.body ?? {}
-  const email = normalizeStaffEmail(req.body?.email)
-  const phone = typeof req.body?.phone === "string" ? req.body.phone.trim() : ""
-  const genderType = normalizeStylistGenderType(req.body?.genderType) ?? "UNISEX"
-  const allowedServiceIds = normalizeAllowedServiceIds(req.body?.allowedServiceIds)
-  const workingHours = normalizeWorkingHours(req.body?.workingHours)
-  const stylistActive = req.body?.isActive === undefined ? true : Boolean(req.body?.isActive)
-  if (!name || !email || !phone || !["STAFF", "RECEPTIONIST"].includes(role)) {
-    return res.status(400).json({ error: "Invalid staff payload" })
+  const { accountId, role } = req.body ?? {}
+  if (typeof accountId !== "string" || !["STAFF", "RECEPTIONIST"].includes(role)) {
+    return res.status(400).json({ error: "Select a verified customer account and a team role." })
   }
-  if (req.body?.genderType !== undefined && !normalizeStylistGenderType(req.body?.genderType)) {
-    return res.status(400).json({ error: "Invalid genderType. Use men, women, or unisex." })
-  }
-  if (!isValidFullName(name)) {
-    return res.status(400).json({ error: "Please provide a valid full name." })
-  }
-  if (!STAFF_EMAIL_PATTERN.test(email)) return res.status(400).json({ error: "Enter a valid e-mail address." })
-  if (!STAFF_PHONE_PATTERN.test(phone)) {
-    return res.status(400).json({ error: "Enter the phone number in international format, e.g. +919876543210." })
-  }
-  const duplicate = await pool.query("SELECT id FROM users WHERE lower(btrim(email)) = $1 LIMIT 1", [email])
-  if (duplicate.rows.length) {
-    return res.status(409).json({ error: "Email already exists" })
-  }
+  const client = await pool.connect()
   try {
-    const id = uuid()
-    const client = await pool.connect()
-    let rows
-    try {
-      await client.query("BEGIN")
-      const inserted = await client.query(
-        `
-          INSERT INTO users (id, name, email, phone, role, latitude, longitude, account_status)
-          VALUES ($1, $2, $3, $4, $5, 0, 0, 'PENDING_VERIFICATION')
-          RETURNING id, name, email, role, phone, account_status, created_at
-        `,
-        [id, name, email, phone, role]
-      )
-      rows = inserted.rows
-      await upsertStaffCapabilities(client, {
-        staffId: id,
-        genderType,
-        allowedServiceIds,
-        workingHours,
-        isActive: stylistActive,
-        replaceAllowedServices: true,
-      })
-      await client.query("COMMIT")
-    } catch (error) {
+    await client.query("BEGIN")
+    const { rows } = await client.query(
+      `UPDATE users SET role = $2, app_session_epoch = app_session_epoch + 1,
+          staff_session_jti = NULL, updated_at = NOW()
+        WHERE id::text = $1 AND role = 'USER' AND account_status = 'ACTIVE' AND email_verified IS TRUE
+        RETURNING id, name, email, role`,
+      [accountId, role]
+    )
+    if (!rows.length) {
       await client.query("ROLLBACK")
-      throw error
-    } finally {
-      client.release()
+      return res.status(409).json({ error: "This account is no longer eligible. Search again." })
     }
-    const row = rows[0]
-    const user = {
-      id: row.id,
-      name: row.name,
-      email: row.email,
-      role: row.role,
-      phone: row.phone,
-      accountStatus: row.account_status,
-      genderType,
-      allowedServiceIds,
-      workingHours,
-      isActive: stylistActive,
-      createdAt: row.created_at,
+    if (role === "STAFF") {
+      await client.query(
+        "INSERT INTO stylist_profiles (stylist_id) VALUES ($1) ON CONFLICT (stylist_id) DO NOTHING",
+        [accountId]
+      )
     }
-    return res.status(201).json({ message: "Staff created", user })
+    await client.query("COMMIT")
+    disconnectUserSockets(accountId)
+    return res.status(201).json({ user: rows[0] })
   } catch (error) {
-    if (error?.code === "23505") {
-      if (error.constraint === "users_phone_unique") {
-        return res.status(409).json({ error: "Phone already exists" })
-      }
-      if (error.constraint === "users_email_unique") {
-        return res.status(409).json({ error: "Email already exists" })
-      }
-      return res.status(409).json({ error: "Staff already exists" })
-    }
-    console.error("Failed to create staff", error)
-    return res.status(500).json({ error: "Internal server error" })
+    await client.query("ROLLBACK").catch(() => undefined)
+    throw error
+  } finally {
+    client.release()
   }
 })
 
@@ -623,6 +585,7 @@ router.patch("/staff/:id", async (req, res) => {
           -- Changing who this account is (e-mail, phone, role) ends any session that was
           -- opened under the old identity; they sign in again.
           staff_session_jti = CASE WHEN $3 IS NOT NULL OR $4 IS NOT NULL OR $5 IS NOT NULL THEN NULL ELSE staff_session_jti END,
+          app_session_epoch = CASE WHEN $5 IS NOT NULL AND $5 <> role THEN app_session_epoch + 1 ELSE app_session_epoch END,
           updated_at = NOW()
         WHERE id = $1 AND role IN ('STAFF', 'RECEPTIONIST')
         RETURNING id, name, email, role, phone, account_status, created_at
@@ -655,8 +618,16 @@ router.patch("/staff/:id", async (req, res) => {
       replaceAllowedServices: allowedServicesProvided,
     })
     await client.query("COMMIT")
+    if (patch.role) disconnectUserSockets(id)
   } catch (error) {
-    await client.query("ROLLBACK")
+    await client.query("ROLLBACK").catch(() => undefined)
+    // Invalid allowedServiceIds and a taken e-mail/phone are the caller's mistake, not a 500.
+    if (error?.code === "BAD_REQUEST") return res.status(400).json({ error: error.message })
+    if (error?.code === "23505") {
+      if (error.constraint === "users_phone_unique") return res.status(409).json({ error: "Phone already exists" })
+      if (error.constraint === "users_email_unique") return res.status(409).json({ error: "Email already exists" })
+      return res.status(409).json({ error: "Staff already exists" })
+    }
     throw error
   } finally {
     client.release()
@@ -677,7 +648,13 @@ router.patch("/staff/:id/shifts", upsertStaffShiftController)
 router.post("/staff/:id/leaves", createStaffLeaveController)
 
 router.delete("/staff/:id", async (req, res) => {
-  await pool.query("DELETE FROM users WHERE id = $1 AND role IN ('STAFF', 'RECEPTIONIST')", [req.params.id])
+  const result = await pool.query(
+    `UPDATE users SET role = 'USER', staff_session_jti = NULL, app_session_epoch = app_session_epoch + 1, updated_at = NOW()
+      WHERE id = $1 AND role IN ('STAFF', 'RECEPTIONIST')`,
+    [req.params.id]
+  )
+  if (!result.rowCount) return res.status(404).json({ error: "Team member not found" })
+  disconnectUserSockets(req.params.id)
   return res.json({ success: true })
 })
 
@@ -759,6 +736,7 @@ router.get("/salons", async (_req, res) => {
       SELECT id, name, address, pincode, latitude, longitude, owner_id
       FROM salons
       ORDER BY created_at DESC
+      LIMIT 500
     `
   )
   const salons = rows.map(row => ({
@@ -775,7 +753,17 @@ router.get("/salons", async (_req, res) => {
 
 router.post("/salons", async (req, res) => {
   const { name, address, pincode, latitude, longitude } = req.body ?? {}
-  if (!name || !address) return res.status(400).json({ error: "Name and address are required" })
+  if (typeof name !== "string" || typeof address !== "string" || !name.trim() || !address.trim()) {
+    return res.status(400).json({ error: "Name and address are required" })
+  }
+  if (name.length > 200 || address.length > 500 || `${pincode ?? ""}`.length > 16) {
+    return res.status(400).json({ error: "Name, address or pincode is too long" })
+  }
+  const lat = Number(latitude ?? 0)
+  const lng = Number(longitude ?? 0)
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return res.status(400).json({ error: "Invalid coordinates" })
+  }
   const id = uuid()
   const { rows } = await pool.query(
     `
@@ -783,7 +771,7 @@ router.post("/salons", async (req, res) => {
       VALUES ($1, $2, $3, $4, $5, $6, $7)
       RETURNING id, name, address, pincode, latitude, longitude, owner_id
     `,
-    [id, name, address, `${pincode ?? ""}`, Number(latitude ?? 0), Number(longitude ?? 0), req.appUser.id]
+    [id, name.trim(), address.trim(), `${pincode ?? ""}`, lat, lng, req.appUser.id]
   )
   const row = rows[0]
   const salon = {

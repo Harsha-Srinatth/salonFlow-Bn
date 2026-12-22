@@ -35,7 +35,7 @@ import {
   computeCancellationRefund,
   CUSTOMER_CANCELLATION_POLICY_RULES,
 } from "./cancellation-policy.js"
-import { canTransitionBookingStatus, normalizeBookingStatus, sanitizeBookingFilters } from "./validators.js"
+import { canTransitionBookingStatus, normalizeBookingStatus, sanitizeBookingFilters, validDateFilter } from "./validators.js"
 import { normalizeVariants, parseVariantSelections, priceCatalogForBooking } from "./variant-pricing.js"
 import { normalizeGallery, normalizeImageUrl, normalizePhotoMeta, normalizeServiceDetails } from "./service-details.js"
 import {
@@ -83,6 +83,8 @@ import { getSalonHours, minutesToLabel } from "../business/service.js"
 const NOTIFY_TIMEZONE = process.env.SALON_TIMEZONE ?? "Asia/Kolkata"
 
 const MAX_CUSTOMER_NAME_LENGTH = 120
+// Ids reach `uuid` columns; a malformed one failed the query as a 500 instead of a 400.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 function formatNotifyDateTime(iso) {
   try {
@@ -207,6 +209,7 @@ export async function transitionAdminBookingStatus({ bookingId, requestedStatus,
   if (nextStatus === "CANCELLED") {
     return cancelBookingAsStaff({ bookingId, actorUserId, publishEvent, publishPaymentEvent, refundPercent })
   }
+  if (nextStatus === "NO-SHOW") await prepareSmsReminders()
   const booking = await withTransaction(async client => {
     const current = await getBookingForUpdate(client, bookingId)
     if (!current) {
@@ -229,6 +232,8 @@ export async function transitionAdminBookingStatus({ bookingId, requestedStatus,
       throw error
     }
     const updated = await updateBookingStatus(client, { bookingId, status: nextStatus, updatedBy: actorUserId })
+    // A no-show will not be visited: its pending SMS reminders must not go out.
+    if (nextStatus === "NO-SHOW") await cancelBookingReminders(client, bookingId)
     await insertAuditLog(client, {
       action: "booking_status_updated",
       performedBy: actorUserId,
@@ -320,7 +325,7 @@ export async function createReceptionBooking({ payload, actorUserId, publishEven
   // question signup does — otherwise reception keeps minting genderless accounts.
   if (!customerGender) throw Object.assign(new Error("Customer gender is required"), { code: "BAD_REQUEST" })
   if (!resolvedServiceIds.length) throw Object.assign(new Error("At least one service is required"), { code: "BAD_REQUEST" })
-  if (!stylistId) throw Object.assign(new Error("Stylist is required"), { code: "BAD_REQUEST" })
+  if (!stylistId || !UUID_PATTERN.test(stylistId)) throw Object.assign(new Error("Stylist is required"), { code: "BAD_REQUEST" })
   if (!startsAt || Number.isNaN(new Date(startsAt).getTime())) throw Object.assign(new Error("Valid slot time is required"), { code: "BAD_REQUEST" })
   const baseCatalog = await listServiceCatalog()
   if (baseCatalog.filter(item => resolvedServiceIds.includes(item.id)).length !== resolvedServiceIds.length) {
@@ -386,7 +391,9 @@ export async function createReceptionBooking({ payload, actorUserId, publishEven
       serviceName,
       serviceItems: pricing.serviceItems,
       stylistId,
-      startsAt,
+      // The instant that was validated above. A zone-less string ("2026-12-21 10:00") is read as
+      // server-local time by JS but as the DB session zone by Postgres, which could differ.
+      startsAt: new Date(startsAt).toISOString(),
       durationMinutes,
       totalAmount: pricing.totalAmount,
       discountAmount: pricing.discountAmount,
@@ -795,7 +802,7 @@ async function buildCustomerBookingContext({ payload, actorUser }) {
   const bookingTime = `${payload.bookingTime ?? ""}`.trim()
   const startsAtRaw = `${payload.startsAt ?? ""}`.trim()
   if (!serviceIds.length) throw Object.assign(new Error("At least one service is required"), { code: "BAD_REQUEST" })
-  if (!stylistId) throw Object.assign(new Error("Stylist is required"), { code: "BAD_REQUEST" })
+  if (!stylistId || !UUID_PATTERN.test(stylistId)) throw Object.assign(new Error("Stylist is required"), { code: "BAD_REQUEST" })
   const customerGender = normalizeCustomerGender(actorUser?.gender)
   const membershipSegment = `${actorUser?.membershipSegment ?? "FREE"}`.trim().toUpperCase() || "FREE"
   const startsAt = startsAtRaw
@@ -944,7 +951,7 @@ async function runCustomerBookingTransaction(client, ctx, { payload, actorUser, 
     startsAt: startsAt.toISOString(),
     durationMinutes,
     totalAmount: pricing.totalAmount,
-    discountAmount,
+    discountAmount: roundMoney(discountAmount),
     payableAmount,
     invoiceNumber: generateInvoiceNumber(),
     status: "CONFIRMED",
@@ -1154,7 +1161,7 @@ export async function saveAdminPayrollPolicy({ payload, actorUserId }) {
 
 export async function getMonthlyDeductionsReport({ month }) {
   const normalized = `${month ?? ""}`.trim()
-  if (!/^\d{4}-\d{2}$/.test(normalized)) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(normalized)) {
     throw Object.assign(new Error("month must be YYYY-MM"), { code: "BAD_REQUEST" })
   }
   return listMonthlyStylistDeductions({ month: normalized })
@@ -1236,17 +1243,19 @@ export async function recordReceptionPayment({ payload, actorUserId, publishPaym
 const ADMIN_PAYMENT_MODE_FILTERS = new Set(["ONLINE", "OFFLINE_CASH", "OFFLINE_UPI"])
 
 export async function getAdminRevenueReport({ month, paymentMode, from, to, limit, offset }) {
-  const normalizedMonth = /^\d{4}-\d{2}$/.test(`${month ?? ""}`.trim())
+  // Default is the current month on the salon's calendar (UTC was still last month until 05:30 IST on the 1st).
+  const normalizedMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(`${month ?? ""}`.trim())
     ? `${month}`.trim()
-    : new Date().toISOString().slice(0, 7)
+    : salonDateString().slice(0, 7)
   const modeRaw = `${paymentMode ?? ""}`.trim().toUpperCase()
   const modeFilter = ADMIN_PAYMENT_MODE_FILTERS.has(modeRaw) ? modeRaw : null
   const summary = await getRevenueSummaryForDate()
   const { payments, pagination } = await listPaymentTransactions({
     month: normalizedMonth,
     paymentMode: modeFilter,
-    from: `${from ?? ""}`.trim() || null,
-    to: `${to ?? ""}`.trim() || null,
+    // Unparseable dates are ignored rather than failing the report on a timestamptz cast.
+    from: validDateFilter(from) || null,
+    to: validDateFilter(to) || null,
     limit: limit ?? 100,
     offset: offset ?? 0,
   })
@@ -1271,6 +1280,7 @@ async function rescheduleBooking({ bookingId, payload, actorUserId }) {
   if (requestedStart && Number.isNaN(requestedStart.getTime())) throw fail("Valid slot time is required")
   const requestedStylistId = `${payload?.stylistId ?? ""}`.trim() || null
   if (!requestedStart && !requestedStylistId) throw fail("Provide a new time and/or a stylist")
+  if (requestedStylistId && !UUID_PATTERN.test(requestedStylistId)) throw fail("Selected stylist is not an active stylist")
 
   await prepareSmsReminders()
   await prepareBookingEmails()

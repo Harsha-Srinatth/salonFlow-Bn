@@ -65,15 +65,32 @@ export function emailRetryDelayMs(attempt) {
   return Math.round(Math.min(7_200_000, 60_000 * 2 ** Math.max(0, attempt - 1)) * (0.8 + Math.random() * 0.4))
 }
 
-async function finish(db, id, fields) {
+async function finish(db, row, fields) {
   const sets = ["locked_until = NULL", "updated_at = NOW()"]
-  const values = [id]
+  const values = [row.id, row.attempts]
   for (const [column, value] of Object.entries(fields)) {
     values.push(value)
     sets.push(`${column} = $${values.length}`)
   }
-  // Only the worker holding the claim may finish it.
-  await db.query(`UPDATE email_messages SET ${sets.join(", ")} WHERE id = $1 AND status = 'SENDING'`, values)
+  // Only the worker holding the claim may finish it. `attempts` goes up on every claim, so it
+  // fences out a worker whose lease ran out and whose row was claimed again by someone else.
+  await db.query(`UPDATE email_messages SET ${sets.join(", ")} WHERE id = $1 AND status = 'SENDING' AND attempts = $2`, values)
+}
+
+/**
+ * Renews this worker's lease right before it works on a row. A batch can outlast the lease
+ * (slow SES calls plus the pause between sends), and once it has run out another instance may
+ * claim the row; sending it here too would deliver the email twice.
+ *
+ * @returns {Promise<boolean>} false when the claim was lost and the row must be left alone
+ */
+async function renewClaim(db, row, config) {
+  const { rowCount } = await db.query(
+    `UPDATE email_messages SET locked_until = NOW() + make_interval(secs => $3), updated_at = NOW()
+      WHERE id = $1 AND status = 'SENDING' AND attempts = $2`,
+    [row.id, row.attempts, config.worker.leaseSeconds]
+  )
+  return rowCount > 0
 }
 
 async function loadBusiness() {
@@ -187,6 +204,8 @@ async function prepareMessage(db, row, config) {
     case "promotional": {
       if (!config.marketingEnabled) return { reason: "marketing is off" }
       if (!user || user.marketing_email_consent !== true || user.marketing_email_unsubscribed_at) return { reason: "no marketing consent" }
+      // Consent belongs to the account's current address; a queued row may hold an old one.
+      if (normalizeEmailAddress(user.email) !== row.recipient) return { reason: "recipient is no longer the account's address" }
       const token = signUnsubscribeToken(user.id, config.linkSecret)
       const unsubscribeUrl = `${config.publicUrl}/email/unsubscribe?token=${encodeURIComponent(token)}`
       const oneClickUrl = `${config.apiPublicUrl}/api/email/unsubscribe?token=${encodeURIComponent(token)}`
@@ -241,15 +260,19 @@ export async function runEmailWorkerOnce({ db = pool, config = emailConfig(), se
   const business = await loadBusiness()
   let sentInPass = 0
   for (const row of rows) {
+    if (!(await renewClaim(db, row, config))) {
+      bump("LOST_CLAIM")
+      continue
+    }
     if (row.attempts > row.max_attempts) {
-      await finish(db, row.id, { status: "FAILED", last_error: "attempt limit reached" })
+      await finish(db, row, { status: "FAILED", last_error: "attempt limit reached" })
       bump("FAILED")
       continue
     }
     try {
       const { reason, data, headers } = await prepareMessage(db, row, config)
       if (reason) {
-        await finish(db, row.id, { status: "SKIPPED", last_error: reason })
+        await finish(db, row, { status: "SKIPPED", last_error: reason })
         bump("SKIPPED")
         continue
       }
@@ -257,12 +280,12 @@ export async function runEmailWorkerOnce({ db = pool, config = emailConfig(), se
       if (sentInPass > 0 && config.worker.sendIntervalMs) await pause(config.worker.sendIntervalMs)
       sentInPass += 1
       const { messageId } = await send({ to: row.recipient, subject, html, text, category: row.category, template: row.template, headers }, config)
-      await finish(db, row.id, { status: "SENT", provider_message_id: messageId, sent_at: new Date(), last_error: null })
+      await finish(db, row, { status: "SENT", provider_message_id: messageId, sent_at: new Date(), last_error: null })
       console.log("email_sent", { id: row.id, template: row.template, to: maskEmail(row.recipient), attempt: row.attempts })
       bump("SENT")
     } catch (error) {
       const giveUp = error?.retryable === false || row.attempts >= row.max_attempts
-      await finish(db, row.id, {
+      await finish(db, row, {
         status: giveUp ? "FAILED" : "PENDING",
         next_attempt_at: new Date(Date.now() + emailRetryDelayMs(row.attempts)),
         last_error: `${error?.message ?? "send failed"}`.slice(0, 400),

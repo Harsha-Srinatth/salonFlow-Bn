@@ -11,6 +11,22 @@ import { markQueueMutated } from "../queue/cache-hooks.js"
 import { decryptEnvelope, encryptEnvelope, hasEnvelopeCryptoEnabled } from "../security/crypto-envelope.js"
 
 let ioRef = null
+/** Redis connections owned by the socket.io adapter (not the shared ones in lib/redis.js). */
+let adapterClients = []
+
+async function closeAdapterClients() {
+  const open = adapterClients
+  adapterClients = []
+  await Promise.allSettled(
+    open.map(async client => {
+      try {
+        await client.quit()
+      } catch {
+        client.disconnect()
+      }
+    })
+  )
+}
 
 /** Room for events that carry no personal data (e.g. service catalog changes). */
 const PUBLIC_UPDATES_ROOM = "public:updates"
@@ -43,7 +59,7 @@ async function resolveUserFromToken(token) {
     const staffPayload = await verifyStaffAccessToken(token)
     const { rows } = await pool.query(
       `
-        SELECT id, role, email, phone, staff_session_jti, app_session_epoch
+        SELECT id, role, email, phone, account_status, staff_session_jti, app_session_epoch
         FROM users
         WHERE id = $1
         LIMIT 1
@@ -53,14 +69,14 @@ async function resolveUserFromToken(token) {
     const row = rows[0] ?? null
     // A staff cookie carries a session id; once it is replaced or revoked (new login, logout)
     // the old cookie must not keep a live socket either.
-    if (row && !isSessionTokenLive(staffPayload, row)) return null
-    return row
+    if (!row || !isSessionTokenLive(staffPayload, row)) return null
+    return { user: row, exp: Number(staffPayload.exp) || null, sessionClaims: { jti: staffPayload.jti, sv: staffPayload.sv } }
   } catch {
     try {
       const firebaseUser = await verifyFirebaseToken(token)
       const { rows } = await pool.query(
         `
-          SELECT id, role, email, phone
+          SELECT id, role, email, phone, account_status
           FROM users
           WHERE firebase_uid = $1 OR ($3::boolean AND lower(btrim(email)) = $2)
           ORDER BY updated_at DESC NULLS LAST
@@ -69,7 +85,7 @@ async function resolveUserFromToken(token) {
         // E-mail only counts when Firebase verified the mailbox (see middleware/auth.js).
         [firebaseUser.uid, `${firebaseUser.email ?? ""}`.trim().toLowerCase(), firebaseUser.email_verified === true]
       )
-      return rows[0] ?? null
+      return rows[0] ? { user: rows[0], exp: Number(firebaseUser.exp) || null, sessionClaims: null } : null
     } catch {
       return null
     }
@@ -90,7 +106,12 @@ function parseHandshakeToken(socket) {
         .map(part => {
           const idx = part.indexOf("=")
           if (idx < 0) return [part, ""]
-          return [part.slice(0, idx), decodeURIComponent(part.slice(idx + 1))]
+          // A malformed %-escape must not throw out of the handshake middleware.
+          try {
+            return [part.slice(0, idx), decodeURIComponent(part.slice(idx + 1))]
+          } catch {
+            return [part.slice(0, idx), ""]
+          }
         })
     )
     const sessionToken = cookies.staff_access_token ?? cookies.app_access_token ?? null
@@ -108,20 +129,77 @@ export async function initSocketGateway(httpServer, { corsOrigin }) {
     path: "/socket.io",
   })
   if (process.env.REDIS_URL) {
-    const pubClient = new Redis(process.env.REDIS_URL)
-    const subClient = pubClient.duplicate()
+    // Same reconnect behaviour as the shared clients in lib/redis.js: capped, jittered backoff
+    // (so a fleet does not reconnect in lockstep) and a reconnect after failover READONLY.
+    // The offline queue is kept so adapter publishes issued during a blip are not dropped.
+    const pubClient = new Redis(process.env.REDIS_URL, {
+      connectTimeout: Number(process.env.REDIS_CONNECT_TIMEOUT_MS ?? 3000) || 3000,
+      keepAlive: 30_000,
+      connectionName: `sahasra-api:socket-pub:${process.pid}`,
+      retryStrategy(times) {
+        const base = Math.min(200 * 2 ** Math.min(times, 6), 5000)
+        return Math.round(base / 2 + Math.random() * (base / 2))
+      },
+      reconnectOnError(error) {
+        return /READONLY|LOADING/.test(error?.message ?? "") ? 2 : false
+      },
+    })
+    const subClient = pubClient.duplicate({ connectionName: `sahasra-api:socket-sub:${process.pid}` })
+    // Without a listener ioredis reports every failed reconnect as an "Unhandled error event".
+    let adapterRedisDown = false
+    const onAdapterRedisError = error => {
+      if (adapterRedisDown) return
+      adapterRedisDown = true
+      console.error("socket_adapter_redis_error", { message: error instanceof Error ? error.message : error })
+    }
+    for (const client of [pubClient, subClient]) {
+      client.on("error", onAdapterRedisError)
+      client.on("ready", () => { adapterRedisDown = false })
+    }
     io.adapter(createAdapter(pubClient, subClient))
+    adapterClients = [pubClient, subClient]
   }
+  // `io.close()` (the shutdown path) closes the adapter, which only unsubscribes: quit the
+  // adapter's own Redis connections too before reporting the server closed.
+  let sessionSweepTimer = null
+  const closeIo = io.close.bind(io)
+  io.close = fn => closeIo(async err => {
+    clearInterval(sessionSweepTimer)
+    await closeAdapterClients()
+    fn?.(err)
+  })
 
   io.use(async (socket, next) => {
-    const ip = getSocketClientIp(socket.handshake)
-    if (!canAcceptHandshake(ip)) return next(new Error("Too many socket handshake attempts"))
-    const token = parseHandshakeToken(socket)
-    const user = await resolveUserFromToken(token)
-    if (!user || !["ADMIN", "RECEPTIONIST", "USER", "STAFF"].includes(user.role)) return next(new Error("Forbidden"))
-    socket.data.user = user
-    return next()
+    // An async middleware that throws never calls `next`, leaving the handshake hanging.
+    try {
+      const ip = getSocketClientIp(socket.handshake)
+      if (!canAcceptHandshake(ip)) return next(new Error("Too many socket handshake attempts"))
+      const token = parseHandshakeToken(socket)
+      const session = await resolveUserFromToken(token)
+      const user = session?.user ?? null
+      if (!isSocketUserAllowed(user)) return next(new Error("Forbidden"))
+      socket.data.user = user
+      socket.data.session = { exp: session.exp, claims: session.sessionClaims }
+      return next()
+    } catch (error) {
+      console.error("socket_handshake_failed", { message: error instanceof Error ? error.message : error })
+      return next(new Error("Forbidden"))
+    }
   })
+
+  // The handshake is the only auth check a socket gets, but sockets live for days. Periodically
+  // re-check every local socket: an expired token closes the transport (the client reconnects
+  // and re-authenticates with a fresh token), a revoked session / role change / deactivation
+  // disconnects for good so it stops receiving booking PII.
+  const sessionSweepMs = Math.max(10_000, Number(process.env.SOCKET_SESSION_RECHECK_MS ?? 5 * 60 * 1000) || 5 * 60 * 1000)
+  let sessionSweepRunning = false
+  sessionSweepTimer = setInterval(() => {
+    if (sessionSweepRunning) return
+    sessionSweepRunning = true
+    void revalidateLocalSockets(io)
+      .catch(error => console.error("socket_session_sweep_failed", { message: error instanceof Error ? error.message : error }))
+      .finally(() => { sessionSweepRunning = false })
+  }, sessionSweepMs).unref()
 
   io.on("connection", socket => {
     // Rooms are decided here, from the authenticated identity, and nowhere else. A client
@@ -148,6 +226,44 @@ export async function initSocketGateway(httpServer, { corsOrigin }) {
   })
   ioRef = io
   return io
+}
+
+function isSocketUserAllowed(user) {
+  if (!user || !["ADMIN", "RECEPTIONIST", "USER", "STAFF"].includes(user.role)) return false
+  if (["RECEPTIONIST", "STAFF"].includes(user.role) && user.account_status !== "ACTIVE") return false
+  return true
+}
+
+async function revalidateLocalSockets(io) {
+  const sockets = [...io.of("/").sockets.values()].filter(socket => socket.data?.user?.id)
+  if (!sockets.length) return
+  const nowSec = Math.floor(Date.now() / 1000)
+  const ids = [...new Set(sockets.map(socket => `${socket.data.user.id}`))]
+  const { rows } = await pool.query(
+    `SELECT id, role, account_status, staff_session_jti, app_session_epoch FROM users WHERE id = ANY($1::uuid[])`,
+    [ids]
+  )
+  const byId = new Map(rows.map(row => [`${row.id}`, row]))
+  for (const socket of sockets) {
+    const { user, session } = socket.data
+    const row = byId.get(`${user.id}`)
+    const revoked =
+      !row ||
+      row.role !== user.role ||
+      !isSocketUserAllowed({ ...user, ...row }) ||
+      (session?.claims && !isSessionTokenLive(session.claims, row))
+    if (revoked) {
+      socket.disconnect(true)
+      continue
+    }
+    // Close only the transport: socket.io clients auto-reconnect after a transport close
+    // (not after a server disconnect) and their auth callback supplies a fresh token.
+    if (session?.exp && session.exp <= nowSec) socket.conn?.close()
+  }
+}
+
+export function disconnectUserSockets(userId) {
+  ioRef?.in(`notify:user:${userId}`).disconnectSockets(true)
 }
 
 export function publishBookingEvent(eventName, payload) {

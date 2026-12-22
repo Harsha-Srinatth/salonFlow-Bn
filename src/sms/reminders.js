@@ -179,15 +179,31 @@ async function sentThisMonth(db) {
   return rows[0].n
 }
 
-async function finish(db, id, fields) {
+async function finish(db, row, fields) {
   const sets = ["locked_until = NULL", "updated_at = NOW()"]
-  const values = [id]
+  const values = [row.id, row.attempts]
   for (const [column, value] of Object.entries(fields)) {
     values.push(value)
     sets.push(`${column} = $${values.length}`)
   }
-  // Only the worker holding the claim may finish it.
-  await db.query(`UPDATE sms_messages SET ${sets.join(", ")} WHERE id = $1 AND status = 'SENDING'`, values)
+  // Only the worker holding the claim may finish it. `attempts` goes up on every claim, so it
+  // fences out a worker whose lease ran out and whose row was claimed again by someone else.
+  await db.query(`UPDATE sms_messages SET ${sets.join(", ")} WHERE id = $1 AND status = 'SENDING' AND attempts = $2`, values)
+}
+
+/**
+ * Renews the lease right before working on a row. A batch of slow sends can outlast the lease,
+ * after which another instance may claim the same row; sending here too would text twice.
+ *
+ * @returns {Promise<boolean>} false when the claim was lost and the row must be left alone
+ */
+async function renewClaim(db, row, config) {
+  const { rowCount } = await db.query(
+    `UPDATE sms_messages SET locked_until = NOW() + make_interval(secs => $3), updated_at = NOW()
+      WHERE id = $1 AND status = 'SENDING' AND attempts = $2`,
+    [row.id, row.attempts, config.worker.leaseSeconds]
+  )
+  return rowCount > 0
 }
 
 async function loadSalonPhone() {
@@ -234,30 +250,34 @@ export async function runSmsRemindersOnce({ db = pool, config = smsConfig() } = 
   let remaining = Math.max(0, config.monthlyLimit - (await sentThisMonth(db)))
   const salonPhone = await loadSalonPhone()
   for (const row of rows) {
+    if (!(await renewClaim(db, row, config))) {
+      bump("LOST_CLAIM")
+      continue
+    }
     if (row.attempts > row.max_attempts) {
-      await finish(db, row.id, { status: "FAILED", last_error: "attempt limit reached" })
+      await finish(db, row, { status: "FAILED", last_error: "attempt limit reached" })
       bump("FAILED")
       continue
     }
     const { reason, booking } = await skipReason(row)
     if (reason) {
-      await finish(db, row.id, { status: "SKIPPED", last_error: reason })
+      await finish(db, row, { status: "SKIPPED", last_error: reason })
       bump("SKIPPED")
       continue
     }
     if (remaining <= 0) {
-      await finish(db, row.id, { status: "SKIPPED", last_error: "monthly limit reached" })
+      await finish(db, row, { status: "SKIPPED", last_error: "monthly limit reached" })
       bump("SKIPPED")
       continue
     }
     remaining -= 1
     try {
       const { messageId } = await sendReminderSms({ to: row.phone, variables: reminderVariables(booking, salonPhone) }, config)
-      await finish(db, row.id, { status: "SENT", provider_message_id: messageId, sent_at: new Date(), last_error: null })
+      await finish(db, row, { status: "SENT", provider_message_id: messageId, sent_at: new Date(), last_error: null })
       bump("SENT")
     } catch (error) {
       const giveUp = !error?.retryable || row.attempts >= row.max_attempts
-      await finish(db, row.id, {
+      await finish(db, row, {
         status: giveUp ? "FAILED" : "PENDING",
         next_attempt_at: new Date(Date.now() + retryDelayMs(row.attempts)),
         last_error: `${error?.message ?? "send failed"}`.slice(0, 400),

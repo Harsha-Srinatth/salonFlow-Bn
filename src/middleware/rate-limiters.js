@@ -1,17 +1,104 @@
-import rateLimit from "express-rate-limit"
+import rateLimit, { MemoryStore } from "express-rate-limit"
+import { getRedisCommandClient } from "../lib/redis.js"
+
+const INCREMENT_LUA = `
+local hits = redis.call('INCR', KEYS[1])
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  ttl = tonumber(ARGV[1])
+end
+return { hits, ttl }
+`
+
+const DECREMENT_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('DECR', KEYS[1]) end
+return 0
+`
+
+/**
+ * express-rate-limit store that counts in Redis when `REDIS_URL` is set and reachable, so every
+ * API instance shares one budget per client (the default memory store gave each instance its
+ * own, multiplying every limit by the instance count). Without Redis, or while it is down, it
+ * counts in this process's memory exactly as before, so a Redis outage never blocks requests.
+ */
+class SharedRateLimitStore {
+  constructor(prefix) {
+    this.prefix = prefix
+    this.localKeys = false
+    this.memory = new MemoryStore()
+  }
+
+  init(options) {
+    this.windowMs = options.windowMs
+    this.memory.init(options)
+  }
+
+  redis() {
+    const client = getRedisCommandClient()
+    return client && client.status === "ready" ? client : null
+  }
+
+  logFailure(error) {
+    console.error("rate_limit_redis_failed", { prefix: this.prefix, message: error instanceof Error ? error.message : error })
+  }
+
+  async increment(key) {
+    const client = this.redis()
+    if (client) {
+      try {
+        const [hits, ttl] = await client.eval(INCREMENT_LUA, 1, `${this.prefix}${key}`, this.windowMs)
+        return { totalHits: Number(hits), resetTime: new Date(Date.now() + Number(ttl)) }
+      } catch (error) {
+        this.logFailure(error)
+      }
+    }
+    return this.memory.increment(key)
+  }
+
+  async decrement(key) {
+    const client = this.redis()
+    if (client) {
+      try {
+        await client.eval(DECREMENT_LUA, 1, `${this.prefix}${key}`)
+        return
+      } catch (error) {
+        this.logFailure(error)
+      }
+    }
+    return this.memory.decrement(key)
+  }
+
+  async resetKey(key) {
+    await this.memory.resetKey(key)
+    const client = this.redis()
+    if (!client) return
+    try {
+      await client.del(`${this.prefix}${key}`)
+    } catch (error) {
+      this.logFailure(error)
+    }
+  }
+}
+
+// Each limiter needs its own key space. Limiters are created once at import, in source order,
+// so the sequence number is the same on every instance running the same build.
+let limiterSequence = 0
 
 /**
  * Shared factory: returns a standard JSON 429 body when the limiter trips.
- * Uses in-memory store by default; for multiple server instances, configure a shared store (Redis) per express-rate-limit docs.
+ * Counts in Redis when configured (shared across instances), in memory otherwise.
  *
  * @param {import("express-rate-limit").Options} options express-rate-limit options
  * @returns {import("express").RequestHandler}
  */
 function createLimiter(options) {
+  limiterSequence += 1
   return rateLimit({
     standardHeaders: true,
     legacyHeaders: false,
     validate: { xForwardedForHeader: false },
+    store: new SharedRateLimitStore(`rl:${limiterSequence}:`),
     handler(req, res) {
       res.status(429).json({
         error: "TOO_MANY_REQUESTS",
@@ -29,14 +116,6 @@ function createLimiter(options) {
 export const loginRateLimit = createLimiter({
   windowMs: Number(process.env.RATE_LOGIN_WINDOW_MS ?? 15 * 60 * 1000),
   limit: Number(process.env.RATE_LOGIN_MAX ?? 25),
-})
-
-/**
- * Same pattern as `loginRateLimit` for `POST /api/auth/staff/login` (isolated bucket so staff traffic does not starve customers).
- */
-export const staffLoginRateLimit = createLimiter({
-  windowMs: Number(process.env.RATE_STAFF_LOGIN_WINDOW_MS ?? 15 * 60 * 1000),
-  limit: Number(process.env.RATE_STAFF_LOGIN_MAX ?? 25),
 })
 
 /**
@@ -103,22 +182,6 @@ export const emailTokenRateLimit = createLimiter({
 export const unsubscribeRateLimit = createLimiter({
   windowMs: Number(process.env.RATE_UNSUBSCRIBE_WINDOW_MS ?? 60 * 60 * 1000),
   limit: Number(process.env.RATE_UNSUBSCRIBE_MAX ?? 120),
-})
-
-/**
- * Limits `POST /api/auth/staff/verify-firebase-phone` (Firebase ID token validation + setup JWT issuance).
- */
-export const staffFirebaseVerifyRateLimit = createLimiter({
-  windowMs: Number(process.env.RATE_STAFF_FIREBASE_VERIFY_WINDOW_MS ?? 60 * 60 * 1000),
-  limit: Number(process.env.RATE_STAFF_FIREBASE_VERIFY_MAX ?? 40),
-})
-
-/**
- * Limits `POST /api/auth/staff/set-password` (setup JWT → bcrypt write).
- */
-export const staffSetPasswordRateLimit = createLimiter({
-  windowMs: Number(process.env.RATE_STAFF_SETPW_WINDOW_MS ?? 60 * 60 * 1000),
-  limit: Number(process.env.RATE_STAFF_SETPW_MAX ?? 20),
 })
 
 /**

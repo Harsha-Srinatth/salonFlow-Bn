@@ -185,7 +185,12 @@ export async function updateBusinessProfile({ payload, actorUserId }) {
   // phone and hours (it used to replace the whole profile with empty fields).
   const { profile: current } = await getBusinessProfile()
   const incoming = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {}
-  const profile = normalizeBusinessProfile({ ...current, ...incoming })
+  const merged = { ...current, ...incoming }
+  // Same for hours: `{ hours: { opensAt } }` must not reset closing time and lunch to defaults.
+  if (incoming.hours && typeof incoming.hours === "object" && !Array.isArray(incoming.hours)) {
+    merged.hours = { ...(current.hours ?? {}), ...incoming.hours }
+  }
+  const profile = normalizeBusinessProfile(merged)
   if (!profile.businessName) throw Object.assign(new Error("Business name is required"), { code: "BAD_REQUEST" })
   await pool.query(
     `

@@ -351,6 +351,13 @@ export async function handleGatewayPayment({ gp, source }) {
     const row = await getRowByOrderId(gp.order_id)
     if (!row) return { result: "UNKNOWN_ORDER" }
     if (gp.amount !== Number(row.amount_paise) || gp.currency !== "INR") return recordMismatch(row, gp, source)
+    // Order already paid by another payment: do not capture this one (capturing it would only take
+    // the customer's money and then refund it). Uncaptured authorizations are voided by Razorpay.
+    if ((row.status === "SUCCESS" || isFinalRow(row)) && row.razorpay_payment_id !== gp.id) {
+      await addEvent(pool, row.id, "DUPLICATE_AUTHORIZATION_SKIPPED", source, { paymentId: gp.id }).catch(() => undefined)
+      plog("duplicate_authorization_skipped", { paymentRef: row.id, orderId: gp.order_id, paymentId: gp.id, source })
+      return { result: "IGNORED_AFTER_SUCCESS" }
+    }
     await applyPending(row, gp, source)
     try {
       const captured = pickGatewayPayment(await razorpay.capturePayment({ paymentId: gp.id, amountPaise: Number(row.amount_paise) }))
@@ -614,20 +621,29 @@ export async function initiateRefund(rowId) {
   const row = claimed[0]
   if (!row) return
   try {
-    const refund = await razorpay.refundPayment({
-      paymentId: row.razorpay_payment_id,
-      amountPaise: Number(row.amount_paise),
-      notes: { payment_ref: row.id, reason: row.booking_failure_code ?? "booking_unavailable" },
-    })
+    // A previous attempt may have reached Razorpay and crashed before saving the refund id; the
+    // sweep then retries. Adopt that refund instead of asking again (a second full refund is
+    // rejected by Razorpay, which would leave this row stuck in REFUND_PENDING forever).
+    const existing = ((await razorpay.fetchPaymentRefunds(row.razorpay_payment_id)).items ?? []).find(
+      item => item.notes?.payment_ref === row.id && item.notes?.reason !== "customer_cancellation" && item.status !== "failed"
+    )
+    const refund =
+      existing ??
+      (await razorpay.refundPayment({
+        paymentId: row.razorpay_payment_id,
+        amountPaise: Number(row.amount_paise),
+        notes: { payment_ref: row.id, reason: row.booking_failure_code ?? "booking_unavailable" },
+      }))
     const processed = refund.status === "processed"
+    // Guarded on REFUND_PENDING: a refund.processed webhook may already have marked it REFUNDED.
     await pool.query(
-      `UPDATE razorpay_payments SET refund_id = $2, refund_status = $3, fulfillment = $4, updated_at = NOW() WHERE id = $1`,
+      `UPDATE razorpay_payments SET refund_id = COALESCE(refund_id, $2), refund_status = $3, fulfillment = $4, updated_at = NOW() WHERE id = $1 AND fulfillment = 'REFUND_PENDING'`,
       [row.id, refund.id, `${refund.status ?? "pending"}`, processed ? "REFUNDED" : "REFUND_INITIATED"]
     )
-    await addEvent(pool, row.id, "REFUND_INITIATED", "SERVER", { refundId: refund.id, status: refund.status })
+    await addEvent(pool, row.id, "REFUND_INITIATED", "SERVER", { refundId: refund.id, status: refund.status, adopted: Boolean(existing) })
     plog("refund_initiated", { paymentRef: row.id, paymentId: row.razorpay_payment_id, refundId: refund.id, status: refund.status })
   } catch (error) {
-    await pool.query(`UPDATE razorpay_payments SET refund_status = NULL, updated_at = NOW() WHERE id = $1`, [row.id])
+    await pool.query(`UPDATE razorpay_payments SET refund_status = NULL, updated_at = NOW() WHERE id = $1 AND refund_status = 'REQUESTING'`, [row.id])
     await addEvent(pool, row.id, "REFUND_REQUEST_FAILED", "SERVER", { code: error?.code ?? null, status: error?.status ?? null }).catch(() => undefined)
     plog("refund_request_failed", { paymentRef: row.id, code: error?.code ?? null, status: error?.status ?? null })
     throw error

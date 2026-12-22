@@ -96,7 +96,7 @@ export function isSessionTokenLive(payload, user) {
  *
  * @type {import("express").RequestHandler}
  */
-async function resolveAppUserFromSessionCookie(sessionToken, { requireActiveSession = false } = {}) {
+async function resolveAppUserFromSessionCookie(sessionToken) {
   if (!sessionToken) return null
   try {
     const payload = await verifyStaffAccessToken(sessionToken)
@@ -106,7 +106,6 @@ async function resolveAppUserFromSessionCookie(sessionToken, { requireActiveSess
     // The session id lives in the database (not process memory), so this holds across
     // restarts and across several instances. Tokens without an id predate this check and
     // are refused: those users simply sign in again once.
-    if (requireActiveSession && !payload.jti) return null
     if (!isSessionTokenLive(payload, user)) return null
     return toAppUser(user)
   } catch {
@@ -114,32 +113,10 @@ async function resolveAppUserFromSessionCookie(sessionToken, { requireActiveSess
   }
 }
 
-/**
- * Reception/staff portal routes: authenticate only via `staff_access_token` so a stale
- * `app_access_token` (e.g. admin) cannot shadow the receptionist session (403 Forbidden).
- *
- * @type {import("express").RequestHandler}
- */
-export async function requireStaffSessionAuth(req, res, next) {
-  try {
-    const appUser = await resolveAppUserFromSessionCookie(req.cookies?.staff_access_token ?? null, {
-      requireActiveSession: true,
-    })
-    if (appUser) {
-      req.appUser = appUser
-      return next()
-    }
-    return res.status(401).json({ error: "Missing authorization token" })
-  } catch (error) {
-    console.error("Staff session auth failed:", error instanceof Error ? error.message : error)
-    res.status(401).json({ error: "Invalid token" })
-  }
-}
-
 export async function requireFirebaseAuth(req, res, next) {
   try {
     const sessionToken = req.cookies?.app_access_token ?? req.cookies?.staff_access_token ?? null
-    const appUser = await resolveAppUserFromSessionCookie(sessionToken, { requireActiveSession: false })
+    const appUser = await resolveAppUserFromSessionCookie(sessionToken)
     if (appUser) {
       req.appUser = appUser
       return next()
@@ -189,7 +166,7 @@ export function requireAppRole(role) {
   return async (req, res, next) => {
     try {
       const appUser = req.appUser ?? toAppUser(await findDbUserByFirebase(req.firebaseUser))
-      if (!appUser || appUser.role !== role) {
+      if (!appUser || appUser.role !== role || (["STAFF", "RECEPTIONIST"].includes(appUser.role) && appUser.accountStatus !== "ACTIVE")) {
         return res.status(403).json({ error: "Forbidden" })
       }
       req.appUser = appUser
@@ -212,7 +189,7 @@ export function requireAnyAppRole(roles) {
   return async (req, res, next) => {
     try {
       const appUser = req.appUser ?? toAppUser(await findDbUserByFirebase(req.firebaseUser))
-      if (!appUser || !roles.includes(appUser.role)) {
+      if (!appUser || !roles.includes(appUser.role) || (["STAFF", "RECEPTIONIST"].includes(appUser.role) && appUser.accountStatus !== "ACTIVE")) {
         return res.status(403).json({ error: "Forbidden" })
       }
       req.appUser = appUser
@@ -235,7 +212,7 @@ export async function attachOptionalAppUser(req, _res, next) {
   req.appUser = null
   try {
     const cookieToken = req.cookies?.app_access_token ?? req.cookies?.staff_access_token ?? null
-    let appUser = await resolveAppUserFromSessionCookie(cookieToken, { requireActiveSession: false })
+    let appUser = await resolveAppUserFromSessionCookie(cookieToken)
     if (!appUser) {
       const auth = req.headers.authorization ?? ""
       const token = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length) : null

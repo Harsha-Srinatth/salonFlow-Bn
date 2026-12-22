@@ -9,7 +9,7 @@ import {
   invalidateCatalogCaches,
   invalidateRevenueSummary,
 } from "../lib/catalog-cache.js"
-import { SALON_TIMEZONE, SALON_TODAY_START_SQL, SALON_TOMORROW_START_SQL, salonDayStartSql } from "../lib/salon-time.js"
+import { SALON_TIMEZONE, SALON_TODAY_START_SQL, SALON_TOMORROW_START_SQL, salonDayStartSql, salonWallClockToDate } from "../lib/salon-time.js"
 import { roundMoney } from "../lib/money.js"
 import { recordRevenueEvent } from "../revenue/telemetry.js"
 import { GENDER_UNSPECIFIED, normalizeCustomerGender } from "../lib/gender.js"
@@ -208,6 +208,10 @@ export async function listBookings(filters) {
 }
 
 export async function listBookingsForCustomer({ customerEmail, customerPhone, limit = 50, offset = 0 }) {
+  // A blank e-mail or phone must match nothing. Passed as '' it matched every booking stored
+  // with a blank value, showing one customer other customers' bookings.
+  customerEmail = `${customerEmail ?? ""}`.trim() || null
+  customerPhone = `${customerPhone ?? ""}`.trim() || null
   const values = [customerEmail, customerPhone, limit, offset]
   const { rows } = await pool.query(
     `
@@ -933,6 +937,8 @@ export async function findOverdueStartedBookingsForAutoComplete() {
       FROM bookings
       WHERE status = 'STARTED'
         AND ${SALON_TODAY_START_SQL} > ${salonDayStartSql("COALESCE(actual_start_at, starts_at)")}
+      ORDER BY starts_at ASC
+      LIMIT 500
     `
   )
   return rows
@@ -944,7 +950,11 @@ export async function findOverdueUpcomingBookingsForNoShow() {
       SELECT id
       FROM bookings
       WHERE status IN ('PENDING', 'CONFIRMED')
+        -- Redundant with the next line, but index-usable: an ended booking has started.
+        AND starts_at < NOW()
         AND (starts_at + (duration_minutes * interval '1 minute')) < NOW()
+      ORDER BY starts_at ASC
+      LIMIT 500
     `
   )
   return rows
@@ -974,6 +984,13 @@ export async function listQueueBookingsForRole({ role, userId, limit = 100 }) {
   if (role === "STAFF") {
     values.push(userId)
     roleWhere = `AND b.stylist_id = $2`
+  } else if (role === "USER") {
+    // A customer sees only their own bookings. Unfiltered, this returned every customer's
+    // booking for the day with names, e-mails and phone numbers.
+    values.push(userId)
+    roleWhere = `AND b.created_by = $2`
+  } else if (role !== "ADMIN" && role !== "RECEPTIONIST") {
+    return []
   }
   const { rows } = await pool.query(
     `
@@ -1035,7 +1052,9 @@ export async function markBookingCompletedWithPenalty({
     `
       SELECT id, stylist_id, starts_at, actual_start_at, duration_minutes
       FROM bookings
-      WHERE id = $1 AND stylist_id = $2 AND status = 'STARTED'
+      -- IS NOT DISTINCT FROM: the overdue sweep passes NULL for a booking whose stylist account
+      -- was deleted (ON DELETE SET NULL); "= NULL" never matched, so it stayed STARTED forever.
+      WHERE id = $1 AND stylist_id IS NOT DISTINCT FROM $2::uuid AND status = 'STARTED'
       LIMIT 1
     `,
     [bookingId, stylistId]
@@ -1060,7 +1079,7 @@ export async function markBookingCompletedWithPenalty({
         penalty_amount = $5,
         updated_by = $2,
         updated_at = NOW()
-      WHERE id = $1 AND stylist_id = $2 AND status = 'STARTED'
+      WHERE id = $1 AND stylist_id IS NOT DISTINCT FROM $2::uuid AND status = 'STARTED'
       RETURNING id, customer_name, customer_name_enc, customer_email, customer_email_enc, customer_phone, customer_phone_enc, service_name, stylist_id, starts_at, duration_minutes, service_items_json, total_amount, discount_amount, payable_amount, actual_start_at, completed_at, overtime_minutes, penalty_amount, invoice_number, status, created_by, created_at, updated_at
     `,
     [bookingId, stylistId, completedAt, overtimeMinutes, penaltyAmount]
@@ -1105,10 +1124,18 @@ export async function upsertPayrollPolicy({ graceMinutes, penaltyPerMinute, upda
   return getPayrollPolicy()
 }
 
+/**
+ * `YYYY-MM` -> [start, end) of that month on the salon's calendar. UTC month bounds put
+ * everything between local midnight and 05:30 IST on the 1st into the previous month.
+ */
+function salonMonthBounds(month) {
+  const [y, m] = `${month}`.trim().split("-").map(Number)
+  const next = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, "0")}-01`
+  return { start: salonWallClockToDate(`${y}-${String(m).padStart(2, "0")}-01`, 0), end: salonWallClockToDate(next, 0) }
+}
+
 export async function listMonthlyStylistDeductions({ month }) {
-  const start = new Date(`${month}-01T00:00:00.000Z`)
-  const end = new Date(start)
-  end.setUTCMonth(start.getUTCMonth() + 1)
+  const { start, end } = salonMonthBounds(month)
   const { rows } = await pool.query(
     `
       SELECT
@@ -1219,9 +1246,7 @@ export async function listPaymentTransactions({ month, paymentMode, from, to, li
   const values = []
   // A custom from/to range replaces the month filter; ANDing them hid every payment outside the month.
   if (!from && !to && month && /^\d{4}-\d{2}$/.test(`${month}`.trim())) {
-    const start = new Date(`${month}-01T00:00:00.000Z`)
-    const end = new Date(start)
-    end.setUTCMonth(end.getUTCMonth() + 1)
+    const { start, end } = salonMonthBounds(month)
     values.push(start.toISOString(), end.toISOString())
     where.push(`p.collected_at >= $${values.length - 1}::timestamptz AND p.collected_at < $${values.length}::timestamptz`)
   }

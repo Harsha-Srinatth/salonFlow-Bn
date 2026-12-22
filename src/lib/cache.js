@@ -51,15 +51,30 @@ function ensureInvalidationSubscriber() {
   if (subscriberReady || !hasRedis()) return
   const subscriber = getRedisSubscriber()
   if (!subscriber) return
+  // Wired exactly once per process. The offline queue is disabled, so SUBSCRIBE sent before the
+  // socket is ready would fail; subscribing on every `ready` covers the first connect and any
+  // reconnect (re-subscribing to the same channel is a no-op in Redis). Previously a failed
+  // subscribe cleared the flag and the next call stacked another `message` listener.
   subscriberReady = true
-  subscriber.subscribe(INVALIDATION_CHANNEL).catch(error => {
-    subscriberReady = false
-    console.error("cache_subscribe_failed", { message: error instanceof Error ? error.message : error })
-  })
+  const subscribe = () => {
+    subscriber.subscribe(INVALIDATION_CHANNEL).catch(error => {
+      console.error("cache_subscribe_failed", { message: error instanceof Error ? error.message : error })
+    })
+  }
+  subscriber.on("ready", subscribe)
+  if (subscriber.status === "ready") subscribe()
   subscriber.on("message", (channel, key) => {
     if (channel !== INVALIDATION_CHANNEL || !key) return
     dropLocal(key)
   })
+}
+
+/**
+ * ±10% TTL jitter: entries written together (deploy, cache flush) would otherwise all expire in
+ * the same millisecond and every instance would reload them at once.
+ */
+function jitter(ttlMs) {
+  return Math.max(1, Math.round(ttlMs * (0.9 + Math.random() * 0.2)))
 }
 
 function dropLocal(key) {
@@ -104,7 +119,7 @@ async function writeL2(key, value, ttlMs) {
   const client = getRedisCommandClient()
   if (!client) return
   try {
-    await client.set(key, JSON.stringify(value), "PX", Math.max(1, Math.trunc(ttlMs)))
+    await client.set(key, JSON.stringify(value), "PX", jitter(Math.max(1, Math.trunc(ttlMs))))
   } catch (error) {
     console.error("cache_l2_write_failed", { key, message: error instanceof Error ? error.message : error })
   }
