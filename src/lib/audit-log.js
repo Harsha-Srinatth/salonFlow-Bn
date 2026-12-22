@@ -10,13 +10,20 @@ import { appendFile } from "node:fs/promises"
  * @param {object} fields Extra structured fields (no secrets)
  */
 export async function auditAuth(category, action, fields = {}) {
-  const line = {
-    ts: new Date().toISOString(),
-    category,
-    action,
-    ...fields,
+  let serialized
+  try {
+    // Fields come from request paths; a BigInt or a circular object must not turn an audit
+    // line into an exception for the caller.
+    const line = {
+      ts: new Date().toISOString(),
+      category,
+      action,
+      ...(fields && typeof fields === "object" ? fields : {}),
+    }
+    serialized = `${JSON.stringify(line, (_key, value) => (typeof value === "bigint" ? value.toString() : value))}\n`
+  } catch (err) {
+    serialized = `${JSON.stringify({ ts: new Date().toISOString(), category, action, auditSerializeError: err instanceof Error ? err.message : "unknown" })}\n`
   }
-  const serialized = `${JSON.stringify(line)}\n`
   console.log(`[AUDIT] ${serialized.trim()}`)
   const path = process.env.AUDIT_LOG_PATH
   if (path) {
@@ -35,5 +42,9 @@ export async function auditAuth(category, action, fields = {}) {
  * @param {object} fields
  */
 export function auditAuthAsync(category, action, fields = {}) {
-  void auditAuth(category, action, fields).catch(() => undefined)
+  try {
+    void auditAuth(category, action, fields).catch(() => undefined)
+  } catch {
+    // never throw into the request path
+  }
 }

@@ -34,7 +34,7 @@ export function getLlmClient() {
  * fallback (a declined request is retried on Anthropic's recommended fallback model inside the
  * same call), and an explicit effort level per route.
  */
-export async function createMessage({ system, messages, tools, maxTokens, effort = "low", outputFormat }) {
+export async function createMessage({ system, messages, tools, maxTokens, effort = "low", outputFormat, timeoutMs }) {
   const llm = getLlmClient()
   if (!llm) throw Object.assign(new Error("Assistant model is not configured"), { code: "LLM_NOT_CONFIGURED" })
   const outputConfig = { effort }
@@ -49,7 +49,7 @@ export async function createMessage({ system, messages, tools, maxTokens, effort
     messages,
     ...(tools?.length ? { tools } : {}),
     output_config: outputConfig,
-  })
+  }, Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeout: Math.floor(timeoutMs), maxRetries: timeoutMs < 15_000 ? 0 : 1 } : undefined)
 }
 
 /** Maps SDK errors to a short, non-sensitive code for logs and API responses. */

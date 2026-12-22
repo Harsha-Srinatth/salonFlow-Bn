@@ -34,7 +34,11 @@ export async function verifyPasswordResetOobCode(oobCode) {
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     const msg = data.error?.message ?? "Invalid or expired reset link"
-    throw new Error(msg)
+    const err = new Error(msg)
+    // A 4xx means Firebase refused the code (expired, used, malformed); anything else is an outage.
+    err.firebaseCode = data.error?.message
+    err.firebaseRejected = res.status >= 400 && res.status < 500
+    throw err
   }
   const email = `${data.email ?? ""}`.trim().toLowerCase()
   if (!email) throw new Error("Could not resolve email from reset code")
@@ -98,6 +102,9 @@ export async function consumePasswordResetOobWithPassword(oobCode, newPassword) 
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     const msg = data.error?.message ?? "Could not invalidate reset link in Firebase"
-    throw new Error(msg)
+    const err = new Error(msg)
+    err.firebaseCode = data.error?.message
+    err.firebaseRejected = res.status >= 400 && res.status < 500
+    throw err
   }
 }

@@ -40,8 +40,20 @@ setInterval(() => {
   for (const [key, bucket] of handshakeBuckets) if (bucket.start < cutoff) handshakeBuckets.delete(key)
 }, 60_000).unref()
 
+// Hard cap on tracked IPs so a burst from many addresses inside one window cannot grow the map
+// without bound between sweeps; past it, the oldest entries are dropped (Map keeps insertion order).
+const handshakeBucketCap = 50_000
+
+/** Per-socket inbound event budget. Clients only ever send a handful of events. */
+const socketEventWindowMs = Math.max(1000, Number(process.env.SOCKET_EVENT_WINDOW_MS ?? 10_000) || 10_000)
+const socketEventMax = Math.max(1, Number(process.env.SOCKET_EVENT_MAX ?? 50) || 50)
+
 function canAcceptHandshake(key) {
   const now = Date.now()
+  if (!handshakeBuckets.has(key) && handshakeBuckets.size >= handshakeBucketCap) {
+    const oldest = handshakeBuckets.keys().next().value
+    handshakeBuckets.delete(oldest)
+  }
   const bucket = handshakeBuckets.get(key) ?? { start: now, count: 0 }
   if (now - bucket.start > handshakeWindowMs) {
     handshakeBuckets.set(key, { start: now, count: 1 })
@@ -127,6 +139,11 @@ export async function initSocketGateway(httpServer, { corsOrigin }) {
       credentials: true,
     },
     path: "/socket.io",
+    // Clients send only tiny control events; the 1 MB default lets one socket push large frames
+    // that are buffered and parsed in full. Keep inbound payloads small.
+    maxHttpBufferSize: Math.max(1024, Number(process.env.SOCKET_MAX_BUFFER_BYTES ?? 16 * 1024) || 16 * 1024),
+    // Drop sockets that never finish the namespace handshake instead of holding them open.
+    connectTimeout: 10_000,
   })
   if (process.env.REDIS_URL) {
     // Same reconnect behaviour as the shared clients in lib/redis.js: capped, jittered backoff
@@ -223,6 +240,24 @@ export async function initSocketGateway(httpServer, { corsOrigin }) {
     // Older clients still announce the room they want. It is accepted and ignored so they
     // keep working; membership above is the only thing that grants events.
     socket.on("booking.subscribe.v1", () => {})
+    // Inbound event budget per socket: a client flooding events is disconnected rather than
+    // allowed to burn CPU on this instance.
+    let windowStart = Date.now()
+    let eventCount = 0
+    socket.use((_packet, next) => {
+      const now = Date.now()
+      if (now - windowStart > socketEventWindowMs) {
+        windowStart = now
+        eventCount = 0
+      }
+      eventCount += 1
+      if (eventCount > socketEventMax) {
+        console.warn("socket_event_rate_limited", { userId: user?.id ?? null })
+        socket.disconnect(true)
+        return
+      }
+      next()
+    })
   })
   ioRef = io
   return io
@@ -291,15 +326,13 @@ export function publishServiceCatalogEvent(eventName, payload) {
 export function publishPaymentEvent(eventName, payload) {
   if (!ioRef) return
   const body = hasEnvelopeCryptoEnabled() ? { encrypted: encryptEnvelope(payload) } : payload
-  ioRef.to("admin:bookings").emit(eventName, body)
-  ioRef.to("reception:bookings").emit(eventName, body)
+  ioRef.to(["admin:bookings", "reception:bookings"]).emit(eventName, body)
 }
 
 export function publishOfferEvent(eventName, payload) {
   if (!ioRef) return
   const body = hasEnvelopeCryptoEnabled() ? { encrypted: encryptEnvelope(payload) } : payload
-  ioRef.to("admin:bookings").emit(eventName, body)
-  ioRef.to("reception:bookings").emit(eventName, body)
+  ioRef.to(["admin:bookings", "reception:bookings"]).emit(eventName, body)
 }
 
 /**

@@ -26,3 +26,12 @@ export const LUNCH_END_MINUTES = 13 * 60 + 30
 export const SLOT_STEP_MINUTES = 15
 /** Customers can book for the salon's today and tomorrow only (see isTodayOrTomorrowInSalon). */
 export const BOOKING_WINDOW_DAYS = 2
+
+/**
+ * Minimum gap (minutes) kept free between two bookings of the same stylist. Read on every call
+ * so the slot list and the booking-time check always agree; junk or negative values mean 0.
+ */
+export function getSlotBufferMinutes() {
+  const value = Math.floor(Number(process.env.BOOKING_SLOT_BUFFER_MINUTES ?? 0))
+  return Number.isFinite(value) && value > 0 ? Math.min(value, 240) : 0
+}

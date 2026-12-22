@@ -130,7 +130,11 @@ async function applySesEvent(snsMessageId, event, db) {
     Complaint: (event?.complaint?.complainedRecipients ?? []).map(entry => entry.emailAddress),
   }[type] ?? event?.mail?.destination ?? []
   const addresses = recipients.map(normalizeEmailAddress).filter(Boolean)
-  const occurredAt = event?.[type.toLowerCase()]?.timestamp ?? event?.mail?.timestamp ?? new Date().toISOString()
+  // A malformed timestamp used to throw RangeError from toISOString(), which answered 500 and
+  // made SNS redeliver the same bad message forever. Fall back to "now" instead.
+  const rawOccurredAt = event?.[type.toLowerCase()]?.timestamp ?? event?.mail?.timestamp
+  const parsedOccurredAt = rawOccurredAt ? new Date(rawOccurredAt) : null
+  const occurredAt = parsedOccurredAt && Number.isFinite(parsedOccurredAt.getTime()) ? parsedOccurredAt : new Date()
 
   const { rows: messages } = providerId
     ? await db.query(`SELECT id FROM email_messages WHERE provider_message_id = $1`, [providerId])
@@ -155,7 +159,7 @@ async function applySesEvent(snsMessageId, event, db) {
         delayType: event?.deliveryDelay?.delayType,
         link: event?.click?.link,
       }),
-      new Date(occurredAt).toISOString(),
+      occurredAt.toISOString(),
     ]
   )
   if (!rowCount) return false
@@ -164,7 +168,7 @@ async function applySesEvent(snsMessageId, event, db) {
   if (column && messages[0]) {
     await db.query(
       `UPDATE email_messages SET ${column} = COALESCE(${column}, $2), updated_at = NOW() WHERE id = $1`,
-      [messages[0].id, new Date(occurredAt).toISOString()]
+      [messages[0].id, occurredAt.toISOString()]
     )
   }
   if (type === "Bounce" && event?.bounce?.bounceType === "Permanent") {
@@ -213,7 +217,19 @@ export async function sesWebhookHandler(req, res) {
       return res.json({ ok: true })
     }
     if (message.Type === "Notification") {
-      await processSesEvent(message.MessageId, JSON.parse(message.Message))
+      let event
+      try {
+        event = JSON.parse(message.Message)
+      } catch {
+        event = null
+      }
+      // A signed notification whose body is not an SES event object will never parse on a
+      // retry either: acknowledge it so SNS stops redelivering it.
+      if (!event || typeof event !== "object" || typeof message.MessageId !== "string" || !message.MessageId) {
+        console.warn("ses_webhook_ignored", { reason: "malformed_event" })
+        return res.json({ ok: true, ignored: true })
+      }
+      await processSesEvent(message.MessageId, event)
     }
     return res.json({ ok: true })
   } catch (error) {

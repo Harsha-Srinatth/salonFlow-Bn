@@ -16,6 +16,8 @@ import { publishBookingEvent, publishPaymentEvent } from "../realtime/socket-gat
 import { orderTtlMinutes, razorpayConfig } from "./config.js"
 import { RazorpayApiError, razorpay, verifyCheckoutSignature, verifyWebhookSignature } from "./razorpay-client.js"
 import { applyCancellationRefundWebhook, reconcileCancellationRefunds } from "./cancel-refund.js"
+import { NEEDS_ATTENTION, SWEEP_CONCURRENCY, forEachLimit } from "./concurrency.js"
+import { applyDuplicateRefundWebhook, queueDuplicateRefund, reconcileDuplicateRefunds } from "./duplicate-refund.js"
 import { ensurePaymentsSchema } from "./schema-init.js"
 import { applyMembershipRefund, handleMembershipGatewayPayment, isMembershipOrder } from "../membership/purchases.js"
 
@@ -37,6 +39,9 @@ const OPEN_STATUSES = ["CREATED", "PENDING"]
 const BUSINESS_BOOKING_ERRORS = new Set(["BAD_REQUEST", "STYLIST_UNAVAILABLE", "PRICE_CHANGED", "PAYMENT_REQUIRED"])
 const MAX_SETTLE_ATTEMPTS = 5
 const RECONCILE_MIN_INTERVAL_MS = 4000
+// Per-tick caps for the background sweep (each row is one or two Razorpay calls).
+const SWEEP_REFUND_LIMIT = 20
+const SWEEP_RECONCILE_LIMIT = 25
 
 function plog(event, fields = {}) {
   // IDs and states only: never keys, signatures, card/UPI details, or raw webhook bodies.
@@ -401,7 +406,7 @@ async function applyPending(row, gp, source) {
 
 async function recordMismatch(row, gp, source) {
   await addEvent(pool, row.id, "AMOUNT_MISMATCH", source, { paymentId: gp.id, gatewayAmount: gp.amount, expected: Number(row.amount_paise), currency: gp.currency }).catch(() => undefined)
-  plog("payment_amount_mismatch", { paymentRef: row.id, orderId: gp.order_id, paymentId: gp.id, gatewayAmount: gp.amount, expected: Number(row.amount_paise), currency: gp.currency, source })
+  plog("payment_amount_mismatch", { paymentRef: row.id, orderId: gp.order_id, paymentId: gp.id, gatewayAmount: gp.amount, expected: Number(row.amount_paise), currency: gp.currency, source, alert: NEEDS_ATTENTION })
   return { result: "MISMATCH" }
 }
 
@@ -570,7 +575,7 @@ export async function settleCapturedPayment({ gp, source }) {
     return { result: "BOOKED" }
   }
   if (duplicateOf) {
-    await refundDuplicate(duplicateOf.row, duplicateOf.gp)
+    await refundDuplicate(duplicateOf.row, duplicateOf.gp, source)
     return { result: "DUPLICATE_PAYMENT" }
   }
   if (refundRowId) {
@@ -650,13 +655,17 @@ export async function initiateRefund(rowId) {
   }
 }
 
-async function refundDuplicate(row, gp) {
+/**
+ * The refund is recorded before it is sent (razorpay_duplicate_refunds), so a Razorpay outage or a
+ * crash only delays it: the sweep retries, and Razorpay's refund notes stop a second refund.
+ */
+async function refundDuplicate(row, gp, source) {
   try {
-    const refund = await razorpay.refundPayment({ paymentId: gp.id, amountPaise: gp.amount, notes: { payment_ref: row.id, reason: "duplicate_payment" } })
-    await addEvent(pool, row.id, "DUPLICATE_PAYMENT_REFUNDED", "SERVER", { paymentId: gp.id, refundId: refund.id })
-    plog("duplicate_payment_refunded", { paymentRef: row.id, paymentId: gp.id, refundId: refund.id })
+    await queueDuplicateRefund({ purpose: "BOOKING", refId: row.id, orderId: row.razorpay_order_id, paymentId: gp.id, amountPaise: gp.amount, source })
   } catch (error) {
-    plog("duplicate_payment_refund_failed", { paymentRef: row.id, paymentId: gp.id, code: error?.code ?? null })
+    // Could not even record it (database down): let the caller's trigger (webhook) retry.
+    plog("duplicate_payment_refund_queue_failed", { paymentRef: row.id, paymentId: gp.id, code: error?.code ?? error?.message ?? null, alert: NEEDS_ATTENTION })
+    throw error
   }
 }
 
@@ -677,7 +686,7 @@ async function applyRefundWebhook({ refund, eventType }) {
   } else if (eventType === "refund.failed") {
     await pool.query(`UPDATE razorpay_payments SET fulfillment = 'REFUND_FAILED', refund_status = 'failed', updated_at = NOW() WHERE id = $1 AND fulfillment IN ('REFUND_PENDING', 'REFUND_INITIATED')`, [row.id])
     await addEvent(pool, row.id, "REFUND_FAILED", "WEBHOOK", { refundId: refund.id })
-    plog("refund_failed_needs_attention", { paymentRef: row.id, refundId: refund.id })
+    plog("refund_failed_needs_attention", { paymentRef: row.id, refundId: refund.id, alert: NEEDS_ATTENTION })
   }
   return "OK"
 }
@@ -869,7 +878,11 @@ export async function processRazorpayWebhook({ rawBody, signature, eventIdHeader
         result = outcome?.result ?? "OK"
       }
     } else if (eventType === "refund.processed" || eventType === "refund.failed") {
-      result = (await applyMembershipRefund({ refund: body?.payload?.refund?.entity, eventType })) ?? (await applyRefundWebhook({ refund: body?.payload?.refund?.entity, eventType }))
+      const refundEntity = body?.payload?.refund?.entity
+      result =
+        (await applyDuplicateRefundWebhook({ refund: refundEntity, eventType })) ??
+        (await applyMembershipRefund({ refund: refundEntity, eventType })) ??
+        (await applyRefundWebhook({ refund: refundEntity, eventType }))
     } else {
       result = "IGNORED_EVENT_TYPE"
     }
@@ -893,57 +906,76 @@ export async function runRazorpaySweep() {
     `UPDATE razorpay_payments SET status = 'FAILED', failure_code = 'ORDER_CREATE_INTERRUPTED', failure_step = 'order_creation', completed_at = NOW(), updated_at = NOW()
      WHERE razorpay_order_id IS NULL AND status = 'CREATED' AND created_at < NOW() - interval '2 minutes'`
   )
-  // Refund attempts that crashed mid-flight, then refunds still waiting to be sent.
+  // Refund attempts that crashed mid-flight, then refunds still waiting to be sent. initiateRefund
+  // claims each row itself (conditional UPDATE to REQUESTING), so instances never send one twice.
   await pool.query(`UPDATE razorpay_payments SET refund_status = NULL WHERE refund_status = 'REQUESTING' AND updated_at < NOW() - interval '2 minutes'`)
-  const { rows: refunds } = await pool.query(`SELECT id FROM razorpay_payments WHERE fulfillment = 'REFUND_PENDING' LIMIT 20`)
-  for (const { id } of refunds) await initiateRefund(id).catch(() => undefined)
+  const { rows: refunds } = await pool.query(`SELECT id FROM razorpay_payments WHERE fulfillment = 'REFUND_PENDING' AND refund_status IS DISTINCT FROM 'REQUESTING' ORDER BY updated_at ASC LIMIT ${SWEEP_REFUND_LIMIT}`)
+  await forEachLimit(refunds, SWEEP_CONCURRENCY, ({ id }) => initiateRefund(id))
 
   // Refunds we started: normally closed by the refund.processed webhook, but if that webhook is
   // late or lost, ask Razorpay directly so the row does not stay REFUND_INITIATED forever.
+  // Claimed by bumping updated_at under SKIP LOCKED: another instance's sweep skips these rows.
   const { rows: initiated } = await pool.query(
-    `SELECT id, refund_id FROM razorpay_payments WHERE fulfillment = 'REFUND_INITIATED' AND refund_id IS NOT NULL AND updated_at < NOW() - interval '1 minute' LIMIT 20`
+    `UPDATE razorpay_payments SET updated_at = NOW()
+     WHERE id IN (
+       SELECT id FROM razorpay_payments
+       WHERE fulfillment = 'REFUND_INITIATED' AND refund_id IS NOT NULL AND updated_at < NOW() - interval '1 minute'
+       ORDER BY updated_at ASC LIMIT ${SWEEP_REFUND_LIMIT} FOR UPDATE SKIP LOCKED
+     ) RETURNING id, refund_id`
   )
-  for (const row of initiated) {
+  await forEachLimit(initiated, SWEEP_CONCURRENCY, async row => {
     try {
       const refund = await razorpay.fetchRefund(row.refund_id)
       if (refund.status === "processed") {
-        await pool.query(`UPDATE razorpay_payments SET fulfillment = 'REFUNDED', refund_status = 'processed', updated_at = NOW() WHERE id = $1 AND fulfillment = 'REFUND_INITIATED'`, [row.id])
-        await addEvent(pool, row.id, "REFUND_PROCESSED", "SWEEP", { refundId: row.refund_id })
-        plog("refund_processed", { paymentRef: row.id, refundId: row.refund_id, source: "SWEEP" })
+        const { rowCount } = await pool.query(`UPDATE razorpay_payments SET fulfillment = 'REFUNDED', refund_status = 'processed', updated_at = NOW() WHERE id = $1 AND fulfillment = 'REFUND_INITIATED'`, [row.id])
+        if (rowCount) {
+          await addEvent(pool, row.id, "REFUND_PROCESSED", "SWEEP", { refundId: row.refund_id }).catch(() => undefined)
+          plog("refund_processed", { paymentRef: row.id, refundId: row.refund_id, source: "SWEEP" })
+        }
       } else if (refund.status === "failed") {
-        await pool.query(`UPDATE razorpay_payments SET fulfillment = 'REFUND_FAILED', refund_status = 'failed', updated_at = NOW() WHERE id = $1 AND fulfillment = 'REFUND_INITIATED'`, [row.id])
-        await addEvent(pool, row.id, "REFUND_FAILED", "SWEEP", { refundId: row.refund_id })
-        plog("refund_failed_needs_attention", { paymentRef: row.id, refundId: row.refund_id })
+        const { rowCount } = await pool.query(`UPDATE razorpay_payments SET fulfillment = 'REFUND_FAILED', refund_status = 'failed', updated_at = NOW() WHERE id = $1 AND fulfillment = 'REFUND_INITIATED'`, [row.id])
+        if (rowCount) {
+          await addEvent(pool, row.id, "REFUND_FAILED", "SWEEP", { refundId: row.refund_id }).catch(() => undefined)
+          plog("refund_failed_needs_attention", { paymentRef: row.id, refundId: row.refund_id, alert: NEEDS_ATTENTION })
+        }
       }
     } catch (error) {
       plog("refund_status_lookup_failed", { paymentRef: row.id, code: error?.code ?? null })
     }
-  }
+  })
 
   await reconcileCancellationRefunds().catch(error => plog("cancel_refund_sweep_failed", { error: error?.code ?? error?.message ?? "error" }))
+  await reconcileDuplicateRefunds().catch(error => plog("duplicate_refund_sweep_failed", { error: error?.code ?? error?.message ?? "error" }))
 
   // Open checkouts past their TTL, attempts with no result yet, and recently closed checkouts that
   // might still have been paid (webhook missing/late): ask Razorpay, then expire what is truly unpaid.
+  // The claim stamps last_reconciled_at under SKIP LOCKED, so two instances never reconcile one row.
   const { rows } = await pool.query(
     `
-      SELECT * FROM razorpay_payments
-      WHERE fulfillment = 'NONE' AND razorpay_order_id IS NOT NULL
-        AND (
-          (status IN ('CREATED', 'PENDING') AND (expires_at <= NOW()
-            OR (payment_attempted_at IS NOT NULL AND COALESCE(last_reconciled_at, 'epoch') < NOW() - interval '2 minutes')
-            -- UPI Intent: the customer tapped an app, so Razorpay has a payment we have not heard about yet
-            -- (no webhook, browser gone). Checking every few minutes finds it long before the TTL.
-            OR (checkout_opened_at IS NOT NULL AND checkout_opened_at < NOW() - interval '3 minutes' AND COALESCE(last_reconciled_at, 'epoch') < NOW() - interval '3 minutes')))
-          OR (status IN ('FAILED', 'CANCELLED', 'EXPIRED') AND created_at > NOW() - interval '2 hours' AND COALESCE(last_reconciled_at, 'epoch') < NOW() - interval '10 minutes')
-        )
-      ORDER BY COALESCE(last_reconciled_at, 'epoch') ASC
-      LIMIT 25
+      UPDATE razorpay_payments SET last_reconciled_at = NOW()
+      WHERE id IN (
+        SELECT id FROM razorpay_payments
+        WHERE fulfillment = 'NONE' AND razorpay_order_id IS NOT NULL
+          AND COALESCE(last_reconciled_at, 'epoch') < NOW() - interval '30 seconds'
+          AND (
+            (status IN ('CREATED', 'PENDING') AND (expires_at <= NOW()
+              OR (payment_attempted_at IS NOT NULL AND COALESCE(last_reconciled_at, 'epoch') < NOW() - interval '2 minutes')
+              -- UPI Intent: the customer tapped an app, so Razorpay has a payment we have not heard about yet
+              -- (no webhook, browser gone). Checking every few minutes finds it long before the TTL.
+              OR (checkout_opened_at IS NOT NULL AND checkout_opened_at < NOW() - interval '3 minutes' AND COALESCE(last_reconciled_at, 'epoch') < NOW() - interval '3 minutes')))
+            OR (status IN ('FAILED', 'CANCELLED', 'EXPIRED') AND created_at > NOW() - interval '2 hours' AND COALESCE(last_reconciled_at, 'epoch') < NOW() - interval '10 minutes')
+          )
+        ORDER BY COALESCE(last_reconciled_at, 'epoch') ASC
+        LIMIT ${SWEEP_RECONCILE_LIMIT}
+        FOR UPDATE SKIP LOCKED
+      )
+      RETURNING *
     `
   )
-  for (const row of rows) {
+  await forEachLimit(rows, SWEEP_CONCURRENCY, async row => {
     await reconcileRow(row, "SWEEP").catch(error => plog("sweep_reconcile_failed", { paymentRef: row.id, error: error?.code ?? error?.message ?? "error" }))
-    await expireIfOpen(row.id, "SWEEP")
-  }
+    await expireIfOpen(row.id, "SWEEP").catch(error => plog("sweep_expire_failed", { paymentRef: row.id, error: error?.code ?? error?.message ?? "error" }))
+  })
   if (rows.length || refunds.length) plog("sweep_done", { reconciled: rows.length, refundsAttempted: refunds.length })
 }
 

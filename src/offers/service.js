@@ -5,6 +5,42 @@ import { OFFER_ROWS_CACHE_KEY, invalidateOfferCaches } from "../lib/catalog-cach
 import { roundMoney } from "../lib/money.js"
 import { createSchemaEnsurer } from "../lib/schema-guard.js"
 
+async function withOfferTransaction(run) {
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+    const value = await run(client)
+    await client.query("COMMIT")
+    return value
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {})
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
+// One batched INSERT for all combo members instead of a round-trip per service.
+async function insertComboServices(client, comboId, serviceIds) {
+  const unique = [...new Set(serviceIds)]
+  if (!unique.length) return
+  await client.query(
+    `
+      INSERT INTO offer_combo_services (id, combo_id, service_id)
+      SELECT ids.id, $1, ids.service_id
+      FROM unnest($2::text[], $3::text[]) AS ids(id, service_id)
+      ON CONFLICT (combo_id, service_id) DO NOTHING
+    `,
+    [comboId, unique.map(() => uuid()), unique]
+  )
+}
+
+// Writes return the admin's refreshed view; drop the cached rows first so it is not stale.
+async function freshOfferCenterData() {
+  await invalidateOfferCaches()
+  return await getOfferCenterData()
+}
+
 const MEMBERSHIP_SEGMENTS = ["FREE", "BASIC", "PREMIUM"]
 const COMBO_CATEGORIES = ["MEN", "WOMEN", "CHILDREN"]
 
@@ -236,20 +272,23 @@ async function upsertGlobalDiscountImpl({ payload, actorUserId }) {
   const startAt = toDate(payload?.startAt)
   const endAt = toDate(payload?.endAt)
   const isEnabled = payload?.isEnabled === undefined ? true : Boolean(payload?.isEnabled)
-  const existing = await pool.query(`SELECT id FROM offer_global_discounts ORDER BY created_at DESC LIMIT 1`)
-  const warning = existing.rows.length ? "Another global discount configuration already exists. Latest settings were updated." : null
-  if (!existing.rows.length) {
-    await pool.query(
-      `INSERT INTO offer_global_discounts (id, discount_percent, start_at, end_at, is_enabled, created_by) VALUES ($1,$2,$3,$4,$5,$6)`,
-      [uuid(), discountPercent, startAt, endAt, isEnabled, actorUserId]
-    )
-  } else {
-    await pool.query(
+  const warning = await withOfferTransaction(async client => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('offer_global_discounts'))`)
+    const existing = await client.query(`SELECT id FROM offer_global_discounts ORDER BY created_at DESC LIMIT 1`)
+    if (!existing.rows.length) {
+      await client.query(
+        `INSERT INTO offer_global_discounts (id, discount_percent, start_at, end_at, is_enabled, created_by) VALUES ($1,$2,$3,$4,$5,$6)`,
+        [uuid(), discountPercent, startAt, endAt, isEnabled, actorUserId]
+      )
+      return null
+    }
+    await client.query(
       `UPDATE offer_global_discounts SET discount_percent=$2,start_at=$3,end_at=$4,is_enabled=$5,updated_at=NOW(),created_by=$6 WHERE id=$1`,
       [existing.rows[0].id, discountPercent, startAt, endAt, isEnabled, actorUserId]
     )
-  }
-  return { warning, center: await getOfferCenterData() }
+    return "Another global discount configuration already exists. Latest settings were updated."
+  })
+  return { warning, center: await freshOfferCenterData() }
 }
 
 async function createServiceDiscountImpl({ payload, actorUserId }) {
@@ -290,7 +329,7 @@ async function createServiceDiscountImpl({ payload, actorUserId }) {
       [uuid(), serviceId, discountPercent, startAt, endAt, isEnabled, actorUserId]
     )
   }
-  return getOfferCenterData()
+  return freshOfferCenterData()
 }
 
 async function createMembershipDiscountImpl({ payload, actorUserId }) {
@@ -303,7 +342,7 @@ async function createMembershipDiscountImpl({ payload, actorUserId }) {
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
     [uuid(), serviceId, segment, discountPercent, toDate(payload?.startAt), toDate(payload?.endAt), payload?.isEnabled !== false, actorUserId]
   )
-  return getOfferCenterData()
+  return freshOfferCenterData()
 }
 
 async function createComboOfferImpl({ payload, actorUserId }) {
@@ -319,15 +358,17 @@ async function createComboOfferImpl({ payload, actorUserId }) {
     throw Object.assign(new Error("Invalid combo payload"), { code: "BAD_REQUEST" })
   }
   const comboId = uuid()
-  await pool.query(
-    `INSERT INTO offer_combos (id, name, description, category, offer_price, visible_segments, start_at, end_at, is_enabled, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6::text[],$7,$8,$9,$10)`,
-    [comboId, name, description || null, category, offerPrice, visibleSegments.length ? visibleSegments : MEMBERSHIP_SEGMENTS, toDate(payload?.startAt), toDate(payload?.endAt), payload?.isEnabled !== false, actorUserId]
-  )
-  for (const serviceId of serviceIds) {
-    await pool.query(`INSERT INTO offer_combo_services (id, combo_id, service_id) VALUES ($1,$2,$3) ON CONFLICT (combo_id, service_id) DO NOTHING`, [uuid(), comboId, serviceId])
-  }
-  return getOfferCenterData()
+  // Combo and its members are written together: a failure part-way must not leave a combo
+  // that customers can book with only some (or none) of its services.
+  await withOfferTransaction(async client => {
+    await client.query(
+      `INSERT INTO offer_combos (id, name, description, category, offer_price, visible_segments, start_at, end_at, is_enabled, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6::text[],$7,$8,$9,$10)`,
+      [comboId, name, description || null, category, offerPrice, visibleSegments.length ? visibleSegments : MEMBERSHIP_SEGMENTS, toDate(payload?.startAt), toDate(payload?.endAt), payload?.isEnabled !== false, actorUserId]
+    )
+    await insertComboServices(client, comboId, serviceIds)
+  })
+  return freshOfferCenterData()
 }
 
 export async function listOfferCalendarEvents() {
@@ -460,7 +501,8 @@ async function updateOfferByTypeImpl({ type, id, payload, actorUserId }) {
     if (!name || !COMBO_CATEGORIES.includes(category) || !Number.isFinite(offerPrice) || offerPrice <= 0) {
       throw Object.assign(new Error("Invalid combo payload"), { code: "BAD_REQUEST" })
     }
-    await pool.query(
+    const updatedCombo = await withOfferTransaction(async client => {
+    const result = await client.query(
       `
         UPDATE offer_combos
         SET name = $2,
@@ -488,13 +530,14 @@ async function updateOfferByTypeImpl({ type, id, payload, actorUserId }) {
         actorUserId,
       ]
     )
+    if (!result.rowCount) return false
     if (serviceIds.length) {
-      await pool.query(`DELETE FROM offer_combo_services WHERE combo_id = $1`, [offerId])
-      for (const serviceId of serviceIds) {
-        await pool.query(`INSERT INTO offer_combo_services (id, combo_id, service_id) VALUES ($1,$2,$3) ON CONFLICT (combo_id, service_id) DO NOTHING`, [uuid(), offerId, serviceId])
-      }
+      await client.query(`DELETE FROM offer_combo_services WHERE combo_id = $1`, [offerId])
+      await insertComboServices(client, offerId, serviceIds)
     }
-    return { updated: true }
+    return true
+    })
+    return { updated: updatedCombo }
   }
 
   throw Object.assign(new Error("Unsupported offer type"), { code: "BAD_REQUEST" })

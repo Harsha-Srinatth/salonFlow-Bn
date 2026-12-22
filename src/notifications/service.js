@@ -68,16 +68,21 @@ export async function notifyUser({ userId, type, title, body, data }) {
 export async function notifyRole({ role, type, title, body, data, excludeUserId }) {
   if (!role || !type || !title) return []
   await ensureNotificationsSchema()
+  // One set-based INSERT ... SELECT: a role inbox with many members used to cost one round
+  // trip per recipient on the request path.
   const { rows } = await pool.query(
-    `SELECT id FROM users WHERE role = $1 AND account_status = 'ACTIVE' AND id <> COALESCE($2, '00000000-0000-0000-0000-000000000000'::uuid)`,
-    [role, excludeUserId ?? null]
+    `
+      INSERT INTO notifications (id, user_id, type, title, body, data_json)
+      SELECT gen_random_uuid(), u.id, $3, $4, $5, $6::jsonb
+      FROM users u
+      WHERE u.role = $1 AND u.account_status = 'ACTIVE'
+        AND u.id <> COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+      RETURNING *
+    `,
+    [role, excludeUserId ?? null, type, title, body ?? null, JSON.stringify(data ?? {})]
   )
-  const notifications = []
-  for (const row of rows) {
-    const notification = await insertNotification({ userId: row.id, type, title, body, data })
-    publishNotificationEvent(notification)
-    notifications.push(notification)
-  }
+  const notifications = rows.map(toNotificationDto)
+  for (const notification of notifications) publishNotificationEvent(notification)
   return notifications
 }
 
@@ -101,7 +106,8 @@ export async function pruneOldNotifications({ readDays = 90, maxDays = 365 } = {
 export async function listNotifications({ userId, limit = 30, offset = 0, unreadOnly = false }) {
   await ensureNotificationsSchema()
   const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100)
-  const safeOffset = Math.max(Number(offset) || 0, 0)
+  // Deep OFFSETs scan and discard every earlier row; nobody pages that far back in an inbox.
+  const safeOffset = Math.min(Math.max(Math.trunc(Number(offset)) || 0, 0), 5000)
   const { rows } = await pool.query(
     `
       SELECT *

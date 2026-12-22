@@ -1,4 +1,5 @@
 import { pool } from "../lib/db-pool.js"
+import { NEEDS_ATTENTION, SWEEP_CONCURRENCY, forEachLimit } from "./concurrency.js"
 import { razorpay } from "./razorpay-client.js"
 
 /**
@@ -35,7 +36,7 @@ export async function initiateCancellationRefund(rowId, source = "SERVER") {
     // A previous attempt may have reached Razorpay and then crashed before we saved the id. Razorpay
     // happily takes a second partial refund, so look for ours first instead of refunding twice.
     const existing = ((await razorpay.fetchPaymentRefunds(row.razorpay_payment_id)).items ?? []).find(
-      item => item.notes?.payment_ref === row.id && item.notes?.reason === "customer_cancellation"
+      item => item.notes?.payment_ref === row.id && item.notes?.reason === "customer_cancellation" && item.status !== "failed"
     )
     const refund =
       existing ??
@@ -73,7 +74,7 @@ export async function applyCancellationRefundWebhook(row, refund, eventType) {
   } else if (eventType === "refund.failed") {
     await pool.query(`UPDATE razorpay_payments SET cancel_refund_status = 'FAILED', updated_at = NOW() WHERE id = $1`, [row.id])
     await addEvent(row.id, "CANCEL_REFUND_FAILED", "WEBHOOK", { refundId: refund.id })
-    plog("cancel_refund_failed_needs_attention", { paymentRef: row.id, refundId: refund.id })
+    plog("cancel_refund_failed_needs_attention", { paymentRef: row.id, refundId: refund.id, alert: NEEDS_ATTENTION })
   }
   return true
 }
@@ -81,25 +82,36 @@ export async function applyCancellationRefundWebhook(row, refund, eventType) {
 /** Sweep: unstick crashed attempts, retry pending refunds, and close INITIATED ones Razorpay has finished. */
 export async function reconcileCancellationRefunds() {
   await pool.query(`UPDATE razorpay_payments SET cancel_refund_status = 'PENDING' WHERE cancel_refund_status = 'REQUESTING' AND updated_at < NOW() - interval '2 minutes'`)
-  const { rows: pending } = await pool.query(`SELECT id FROM razorpay_payments WHERE cancel_refund_status = 'PENDING' LIMIT 20`)
-  for (const { id } of pending) await initiateCancellationRefund(id, "SWEEP").catch(() => undefined)
+  // initiateCancellationRefund claims each row (PENDING -> REQUESTING) itself, so a row is sent once.
+  const { rows: pending } = await pool.query(`SELECT id FROM razorpay_payments WHERE cancel_refund_status = 'PENDING' ORDER BY updated_at ASC LIMIT 20`)
+  await forEachLimit(pending, SWEEP_CONCURRENCY, ({ id }) => initiateCancellationRefund(id, "SWEEP"))
+  // Lease by bumping updated_at under SKIP LOCKED: another instance's sweep skips these rows.
   const { rows: initiated } = await pool.query(
-    `SELECT id, cancel_refund_id FROM razorpay_payments WHERE cancel_refund_status = 'INITIATED' AND cancel_refund_id IS NOT NULL AND updated_at < NOW() - interval '1 minute' LIMIT 20`
+    `UPDATE razorpay_payments SET updated_at = NOW()
+     WHERE id IN (
+       SELECT id FROM razorpay_payments
+       WHERE cancel_refund_status = 'INITIATED' AND cancel_refund_id IS NOT NULL AND updated_at < NOW() - interval '1 minute'
+       ORDER BY updated_at ASC LIMIT 20 FOR UPDATE SKIP LOCKED
+     ) RETURNING id, cancel_refund_id`
   )
-  for (const row of initiated) {
+  await forEachLimit(initiated, SWEEP_CONCURRENCY, async row => {
     try {
       const refund = await razorpay.fetchRefund(row.cancel_refund_id)
       if (refund.status === "processed") {
-        await pool.query(`UPDATE razorpay_payments SET cancel_refund_status = 'PROCESSED', updated_at = NOW() WHERE id = $1 AND cancel_refund_status = 'INITIATED'`, [row.id])
-        await addEvent(row.id, "CANCEL_REFUND_PROCESSED", "SWEEP", { refundId: row.cancel_refund_id })
-        plog("cancel_refund_processed", { paymentRef: row.id, refundId: row.cancel_refund_id, source: "SWEEP" })
+        const { rowCount } = await pool.query(`UPDATE razorpay_payments SET cancel_refund_status = 'PROCESSED', updated_at = NOW() WHERE id = $1 AND cancel_refund_status = 'INITIATED'`, [row.id])
+        if (rowCount) {
+          await addEvent(row.id, "CANCEL_REFUND_PROCESSED", "SWEEP", { refundId: row.cancel_refund_id })
+          plog("cancel_refund_processed", { paymentRef: row.id, refundId: row.cancel_refund_id, source: "SWEEP" })
+        }
       } else if (refund.status === "failed") {
-        await pool.query(`UPDATE razorpay_payments SET cancel_refund_status = 'FAILED', updated_at = NOW() WHERE id = $1 AND cancel_refund_status = 'INITIATED'`, [row.id])
-        await addEvent(row.id, "CANCEL_REFUND_FAILED", "SWEEP", { refundId: row.cancel_refund_id })
-        plog("cancel_refund_failed_needs_attention", { paymentRef: row.id, refundId: row.cancel_refund_id })
+        const { rowCount } = await pool.query(`UPDATE razorpay_payments SET cancel_refund_status = 'FAILED', updated_at = NOW() WHERE id = $1 AND cancel_refund_status = 'INITIATED'`, [row.id])
+        if (rowCount) {
+          await addEvent(row.id, "CANCEL_REFUND_FAILED", "SWEEP", { refundId: row.cancel_refund_id })
+          plog("cancel_refund_failed_needs_attention", { paymentRef: row.id, refundId: row.cancel_refund_id, alert: NEEDS_ATTENTION })
+        }
       }
     } catch (error) {
       plog("cancel_refund_status_lookup_failed", { paymentRef: row.id, code: error?.code ?? null })
     }
-  }
+  })
 }

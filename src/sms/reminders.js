@@ -259,7 +259,23 @@ export async function runSmsRemindersOnce({ db = pool, config = smsConfig() } = 
       bump("FAILED")
       continue
     }
-    const { reason, booking } = await skipReason(row)
+    // A failed booking lookup (DB blip, bad row) must not abort the pass and strand the rest of
+    // the claimed batch until their leases expire: put this one back for a later retry.
+    let checked
+    try {
+      checked = await skipReason(row)
+    } catch (error) {
+      const giveUp = row.attempts >= row.max_attempts
+      await finish(db, row, {
+        status: giveUp ? "FAILED" : "PENDING",
+        next_attempt_at: new Date(Date.now() + retryDelayMs(row.attempts)),
+        last_error: `booking check failed: ${error?.message ?? "error"}`.slice(0, 400),
+      }).catch(() => {})
+      console.error("sms_booking_check_failed", { id: row.id, error: error?.message, willRetry: !giveUp })
+      bump(giveUp ? "FAILED" : "RETRY")
+      continue
+    }
+    const { reason, booking } = checked
     if (reason) {
       await finish(db, row, { status: "SKIPPED", last_error: reason })
       bump("SKIPPED")

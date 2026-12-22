@@ -111,7 +111,15 @@ app.use(
 // gzip JSON responses. The service catalog (≈150 services with details/variants) and booking
 // lists were sent uncompressed; text JSON shrinks ~80%, which is most of a list's load time on
 // a phone connection. Tiny bodies are skipped (threshold) since gzip would only add overhead.
-app.use(compression({ threshold: 1024 }))
+// Streaming responses (SSE) must not be buffered by gzip; socket.io is attached to the HTTP server
+// directly, so Express middleware (this included) never sees its traffic.
+app.use(compression({
+  threshold: 1024,
+  filter(req, res) {
+    if (`${res.getHeader("Content-Type") ?? ""}`.startsWith("text/event-stream")) return false
+    return compression.filter(req, res)
+  },
+}))
 
 app.use(
   cors({
@@ -169,6 +177,14 @@ app.use(express.json({ limit: "256kb" }))
 app.use(cookieParser())
 app.use(attachRequestId)
 
+// API responses carry personal data (bookings, profiles, payments); a shared proxy or the browser
+// cache must not keep them unless a route opts in (public catalog routes set their own
+// Cache-Control, which replaces this default).
+app.use("/api", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store")
+  next()
+})
+
 // While draining, ask keep-alive clients (and the LB) to open their next request elsewhere.
 app.use((_req, res, next) => {
   if (shuttingDown) res.setHeader("Connection", "close")
@@ -208,6 +224,11 @@ app.use("/api/public", publicRoutes)
 app.use("/api/assistant", assistantRoutes)
 app.use("/api/email", emailRoutes)
 
+// Unknown routes answer JSON (with the request id) instead of Express's HTML "Cannot GET" page.
+app.use((req, res) => {
+  res.status(404).json({ error: "Not found", requestId: req.requestId })
+})
+
 // Postgres errors that mean "the client sent something malformed" rather than
 // "the server broke": invalid uuid/number/timestamp text, out-of-range values.
 const CLIENT_INPUT_PG_CODES = new Set(["22P02", "22007", "22008", "22003", "22001", "23514"])
@@ -232,9 +253,13 @@ app.use((err, req, res, next) => {
 
   const messages = {
     400: "Invalid request",
+    401: "Unauthorized",
     403: "Forbidden",
+    404: "Not found",
     409: "That already exists",
     413: "Request body too large",
+    415: "Unsupported content type",
+    429: "Too many requests",
   }
   // `expose` marks errors whose message was written for the end user (validation, "not configured").
   const exposed = err?.expose === true && typeof err.message === "string" && err.message

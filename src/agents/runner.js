@@ -10,6 +10,12 @@ import { executeTool, toolDefinitionsFor } from "./tools.js"
 export const MAX_HISTORY_MESSAGES = 12
 export const MAX_USER_MESSAGE_CHARS = 1000
 const MAX_ASSISTANT_MESSAGE_CHARS = 4000
+// Whole-turn ceilings. Each model call already has its own timeout, but a tool loop of several
+// calls must not hold the HTTP request for minutes or spend unbounded tokens on one turn.
+const TURN_DEADLINE_MS = Number(process.env.ASSISTANT_TURN_TIMEOUT_MS ?? 60_000)
+const MIN_CALL_BUDGET_MS = 3_000
+const MAX_TOOL_CALLS_PER_STEP = 8
+const TURN_INPUT_TOKEN_BUDGET = Number(process.env.ASSISTANT_TURN_INPUT_TOKEN_BUDGET ?? 120_000)
 
 function badRequest(message) {
   return Object.assign(new Error(message), { status: 400, expose: true })
@@ -119,9 +125,15 @@ export async function runConversationalAgent({ agentId, appUser, conversation })
 
   try {
     while (iterations < agent.maxIterations) {
+      const remainingMs = started + TURN_DEADLINE_MS - Date.now()
+      if (remainingMs < MIN_CALL_BUDGET_MS) return basicAnswer("turn_deadline")
+      if (inputTokens > TURN_INPUT_TOKEN_BUDGET) return basicAnswer("token_budget")
       iterations += 1
-      const response = await createMessage({ system, messages: working, tools, maxTokens: agent.maxTokens, effort: agent.effort })
-      inputTokens += Number(response.usage?.input_tokens ?? 0) + Number(response.usage?.cache_read_input_tokens ?? 0)
+      const response = await createMessage({ system, messages: working, tools, maxTokens: agent.maxTokens, effort: agent.effort, timeoutMs: remainingMs })
+      inputTokens +=
+        Number(response.usage?.input_tokens ?? 0) +
+        Number(response.usage?.cache_read_input_tokens ?? 0) +
+        Number(response.usage?.cache_creation_input_tokens ?? 0)
       outputTokens += Number(response.usage?.output_tokens ?? 0)
 
       if (response.stop_reason === "refusal") {
@@ -136,7 +148,11 @@ export async function runConversationalAgent({ agentId, appUser, conversation })
       const toolCalls = response.content.filter(block => block.type === "tool_use")
       if (response.stop_reason === "tool_use" && toolCalls.length) {
         const results = await Promise.all(
-          toolCalls.map(async call => {
+          toolCalls.map(async (call, index) => {
+            // Bound fan-out: each tool is a DB round trip, and the model may emit many at once.
+            if (index >= MAX_TOOL_CALLS_PER_STEP) {
+              return { type: "tool_result", tool_use_id: call.id, content: JSON.stringify({ error: "Too many tool calls at once; ask for fewer." }), is_error: true }
+            }
             toolsUsed.push(call.name)
             const result = await executeTool({ agent, ctx, name: call.name, input: call.input })
             return { type: "tool_result", tool_use_id: call.id, content: result.content, ...(result.isError ? { is_error: true } : {}) }
@@ -208,6 +224,7 @@ Current short description: ${service.description || "(none)"}
 ${note ? `Admin's notes for the draft: ${note}` : ""}`
   try {
     const response = await createMessage({
+      timeoutMs: TURN_DEADLINE_MS,
       system,
       messages: [{ role: "user", content: user }],
       maxTokens: SERVICE_CONTENT_AGENT.maxTokens,

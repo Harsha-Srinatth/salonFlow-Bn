@@ -34,6 +34,8 @@ export const ensureFeedbackSchema = createSchemaEnsurer({
     await client.query(`CREATE INDEX IF NOT EXISTS feedback_status_idx ON feedback(status)`)
     await client.query(`CREATE INDEX IF NOT EXISTS feedback_customer_id_idx ON feedback(customer_id)`)
     await client.query(`CREATE INDEX IF NOT EXISTS feedback_created_at_idx ON feedback(created_at)`)
+    // Stylist dashboards read "latest feedback for this stylist" on every load.
+    await client.query(`CREATE INDEX IF NOT EXISTS feedback_stylist_created_idx ON feedback(stylist_id, created_at DESC)`)
     // "What stood out" chips the customer picks, and a note only the salon team sees.
     await client.query(`ALTER TABLE feedback ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}'`)
     await client.query(`ALTER TABLE feedback ADD COLUMN IF NOT EXISTS internal_note TEXT`)

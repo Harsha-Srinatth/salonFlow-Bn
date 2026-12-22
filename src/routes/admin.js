@@ -471,6 +471,7 @@ router.get("/staff", async (_req, res) => {
       WHERE role IN ('STAFF', 'RECEPTIONIST')
       GROUP BY u.id, u.name, u.email, u.role, u.phone, u.account_status, u.created_at, sp.target_segment, sp.working_hours_json, sp.is_active
       ORDER BY u.created_at DESC
+      LIMIT 500
     `
   )
   const staff = rows.map(row => ({
@@ -586,11 +587,16 @@ router.patch("/staff/:id", async (req, res) => {
           -- opened under the old identity; they sign in again.
           staff_session_jti = CASE WHEN $3 IS NOT NULL OR $4 IS NOT NULL OR $5 IS NOT NULL THEN NULL ELSE staff_session_jti END,
           app_session_epoch = CASE WHEN $5 IS NOT NULL AND $5 <> role THEN app_session_epoch + 1 ELSE app_session_epoch END,
+          -- An admin-typed address/number has not been proved by the account holder. Keeping the
+          -- old "verified" flag would let this account (once back to USER) claim the bookings
+          -- and marketing consent of whoever really owns the new address or number.
+          email_verified = CASE WHEN $6::text IS NOT NULL AND lower(btrim(COALESCE(email, ''))) <> $6::text THEN FALSE ELSE email_verified END,
+          phone_verified = CASE WHEN $4 IS NOT NULL AND phone IS DISTINCT FROM $4 THEN FALSE ELSE phone_verified END,
           updated_at = NOW()
         WHERE id = $1 AND role IN ('STAFF', 'RECEPTIONIST')
         RETURNING id, name, email, role, phone, account_status, created_at
       `,
-      [id, patch.name, patch.email, patch.phone, patch.role]
+      [id, patch.name, patch.email, patch.phone, patch.role, patch.email]
     )
     rows = updated.rows
     if (!rows.length) {

@@ -4,6 +4,8 @@ import { roundMoney } from "../lib/money.js"
 import { createPaymentTransaction } from "../bookings/repository.js"
 import { isRazorpayConfigured, razorpayConfig } from "../payments/config.js"
 import { razorpay, verifyCheckoutSignature } from "../payments/razorpay-client.js"
+import { NEEDS_ATTENTION, SWEEP_CONCURRENCY, forEachLimit } from "../payments/concurrency.js"
+import { queueDuplicateRefund } from "../payments/duplicate-refund.js"
 import { publishPaymentEvent } from "../realtime/socket-gateway.js"
 import { ensureMembershipSchema } from "./service.js"
 
@@ -45,23 +47,24 @@ function hasHigherActivePlan(user, segment) {
  */
 async function refundMembershipPaymentOnce({ purchaseRef, paymentId, amountPaise, reason }) {
   const existing = ((await razorpay.fetchPaymentRefunds(paymentId))?.items ?? []).find(
-    item => item?.notes?.purchase_ref === purchaseRef && item?.notes?.reason === reason
+    // A failed refund does not count: the money is still with us and must be sent again.
+    item => item?.notes?.purchase_ref === purchaseRef && item?.notes?.reason === reason && item?.status !== "failed"
   )
   if (existing) return existing
   return razorpay.refundPayment({ paymentId, amountPaise, notes: { purpose: "membership", purchase_ref: purchaseRef, reason } })
 }
 
 /**
- * A second payment captured on an order that is already settled. Nothing records it, so the money
- * goes straight back. A webhook rethrows on failure so Razorpay redelivers it and we try again.
+ * A second payment captured on an order that is already settled. The refund is recorded first
+ * (razorpay_duplicate_refunds, keyed by payment id) and then sent, so a Razorpay outage only delays
+ * it: the payments sweep retries, and the refund notes stop it from ever going out twice. Only a
+ * failure to record it is rethrown (a webhook then gets redelivered).
  */
 async function refundDuplicateMembershipPayment(row, gp, source) {
   try {
-    const refund = await refundMembershipPaymentOnce({ purchaseRef: row.id, paymentId: gp.id, amountPaise: gp.amount, reason: "duplicate_payment" })
-    mlog("duplicate_payment_refunded", { purchaseRef: row.id, paymentId: gp.id, refundId: refund?.id ?? null, source })
-    return { result: "DUPLICATE_REFUNDED" }
+    return await queueDuplicateRefund({ purpose: "MEMBERSHIP", refId: row.id, orderId: row.razorpay_order_id, paymentId: gp.id, amountPaise: gp.amount, source })
   } catch (error) {
-    mlog("duplicate_payment_refund_failed_needs_attention", { purchaseRef: row.id, paymentId: gp.id, source, code: error?.code ?? error?.message ?? null })
+    mlog("duplicate_payment_refund_queue_failed", { purchaseRef: row.id, paymentId: gp.id, source, code: error?.code ?? error?.message ?? null, alert: NEEDS_ATTENTION })
     if (source === "WEBHOOK") throw error
     return { result: "DUPLICATE_REFUND_FAILED" }
   }
@@ -303,7 +306,7 @@ async function markMismatch(row, gp) {
      WHERE id = $1 AND status = 'CREATED'`,
     [row.id, gp.id]
   )
-  mlog("amount_mismatch", { purchaseRef: row.id, orderId: row.razorpay_order_id })
+  mlog("amount_mismatch", { purchaseRef: row.id, orderId: row.razorpay_order_id, paymentId: gp.id, gatewayAmount: gp.amount, expected: Number(row.amount_paise), alert: NEEDS_ATTENTION })
   return { result: "MISMATCH" }
 }
 
@@ -409,6 +412,10 @@ export async function applyMembershipRefund({ refund, eventType }) {
   const { rows } = await pool.query(`SELECT * FROM membership_purchases WHERE razorpay_payment_id = $1`, [paymentId])
   const row = rows[0]
   if (!row) return null
+  if (eventType === "refund.failed") {
+    mlog("refund_failed_needs_attention", { purchaseRef: row.id, paymentId, refundId: refund?.id ?? null, status: row.status, alert: NEEDS_ATTENTION })
+    return "MEMBERSHIP_REFUND_FAILED"
+  }
   if (eventType !== "refund.processed") return "MEMBERSHIP_REFUND_NOT_PROCESSED"
   // Only a refund of the whole payment ends the membership; a partial refund is just recorded.
   if (Number(refund.amount) < Number(row.amount_paise)) return "MEMBERSHIP_PARTIAL_REFUND"
@@ -465,25 +472,37 @@ export async function reconcileMembershipPurchase(id) {
 /** Safe on every instance: every change is row-locked or conditional. */
 export async function runMembershipSweep() {
   await ensureMembershipSchema()
+  // Each row is claimed by bumping updated_at under SKIP LOCKED (a one-minute lease), so two
+  // instances running the sweep never reconcile or refund the same purchase at the same time.
   const { rows } = await pool.query(
-    `SELECT * FROM membership_purchases WHERE status = 'CREATED' AND razorpay_order_id IS NOT NULL
-       AND created_at < NOW() - interval '2 minutes' AND created_at > NOW() - interval '3 days'
-     ORDER BY created_at ASC LIMIT $1`,
+    `UPDATE membership_purchases SET updated_at = NOW()
+     WHERE id IN (
+       SELECT id FROM membership_purchases WHERE status = 'CREATED' AND razorpay_order_id IS NOT NULL
+         AND created_at < NOW() - interval '2 minutes' AND created_at > NOW() - interval '3 days'
+         AND updated_at < NOW() - interval '1 minute'
+       ORDER BY updated_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED
+     ) RETURNING *`,
     [MAX_SWEEP_ROWS]
   )
-  for (const row of rows) {
+  await forEachLimit(rows, SWEEP_CONCURRENCY, async row => {
     try {
       await reconcilePurchase(row, "SWEEP")
     } catch (error) {
       mlog("sweep_row_failed", { purchaseRef: row.id, code: error?.code ?? null })
     }
-  }
+  })
   // Captured payments that must go back (superseded plans): retry until Razorpay takes the refund.
+  // The lease also keeps the sweep off a row whose refund settleMembership is sending right now.
   const { rows: pendingRefunds } = await pool.query(
-    `SELECT * FROM membership_purchases WHERE status = 'REFUND_PENDING' AND razorpay_payment_id IS NOT NULL ORDER BY updated_at ASC LIMIT $1`,
+    `UPDATE membership_purchases SET updated_at = NOW()
+     WHERE id IN (
+       SELECT id FROM membership_purchases WHERE status = 'REFUND_PENDING' AND razorpay_payment_id IS NOT NULL
+         AND updated_at < NOW() - interval '1 minute'
+       ORDER BY updated_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED
+     ) RETURNING *`,
     [MAX_SWEEP_ROWS]
   )
-  for (const row of pendingRefunds) await settlePendingRefund(row, "SWEEP")
+  await forEachLimit(pendingRefunds, SWEEP_CONCURRENCY, row => settlePendingRefund(row, "SWEEP"))
   // Rows with no order id (order creation crashed mid-way) can never be paid: close them.
   await pool.query(`UPDATE membership_purchases SET status = 'EXPIRED', updated_at = NOW() WHERE status = 'CREATED' AND razorpay_order_id IS NULL AND created_at < NOW() - interval '10 minutes'`)
   // Lapsed paid memberships go back to Free. Memberships with no expiry (granted at the desk) stay.

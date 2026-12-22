@@ -321,7 +321,8 @@ export async function runEmailMaintenance({ db = pool, config = emailConfig() } 
   const { rows } = await db.query(
     `SELECT u.id FROM users u
       WHERE u.pending_email_signup_at < NOW() - make_interval(hours => $1)
-        AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.created_by = u.id)`,
+        AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.created_by = u.id)
+      LIMIT 1000`,
     [config.pendingSignupRetentionHours]
   )
   let removed = 0

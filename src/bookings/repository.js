@@ -16,6 +16,7 @@ import { GENDER_UNSPECIFIED, normalizeCustomerGender } from "../lib/gender.js"
 import { decryptPiiText, encryptPiiText } from "../security/crypto-envelope.js"
 import { normalizeBookingStatus } from "./validators.js"
 import { buildServiceImageList } from "./service-details.js"
+import { getSlotBufferMinutes } from "./constants.js"
 
 const BOOKING_PAYMENT_AGG_COLUMNS = `
   COALESCE((
@@ -294,19 +295,21 @@ export async function getBookingForUpdate(client, bookingId) {
 export async function updateBookingStatus(client, { bookingId, status, updatedBy }) {
   const { rows } = await client.query(
     `
-      UPDATE bookings
-      SET status = $2, updated_by = $3, updated_at = NOW()
-      WHERE id = $1
-      RETURNING id, customer_name, customer_name_enc, customer_email, customer_email_enc, customer_phone, customer_phone_enc, service_name, stylist_id, starts_at, duration_minutes, service_items_json, total_amount, discount_amount, payable_amount, actual_start_at, completed_at, overtime_minutes, penalty_amount, invoice_number, status, created_by, created_at, updated_at
+      WITH updated AS (
+        UPDATE bookings
+        SET status = $2, updated_by = $3, updated_at = NOW()
+        WHERE id = $1
+        RETURNING id, customer_name, customer_name_enc, customer_email, customer_email_enc, customer_phone, customer_phone_enc, service_name, stylist_id, starts_at, duration_minutes, service_items_json, total_amount, discount_amount, payable_amount, actual_start_at, completed_at, overtime_minutes, penalty_amount, invoice_number, status, created_by, created_at, updated_at
+      )
+      -- Stylist name in the same round trip (and on the transaction's own connection).
+      SELECT updated.*, u.name AS stylist_name
+      FROM updated
+      LEFT JOIN users u ON u.id = updated.stylist_id
     `,
     [bookingId, status, updatedBy]
   )
   if (!rows[0]) return null
-  // Must use the transaction's own connection: this runs while `client` is checked
-  // out, and asking the pool for a second one deadlocks it once every connection is
-  // held by a transaction waiting for another.
-  const { rows: stylistRows } = await client.query("SELECT name FROM users WHERE id = $1 LIMIT 1", [rows[0].stylist_id])
-  return toBookingDto({ ...rows[0], stylist_name: stylistRows[0]?.name ?? null })
+  return toBookingDto(rows[0])
 }
 
 export async function insertAuditLog(client, { action, performedBy, resourceId, originalValue, newValue }) {
@@ -357,6 +360,7 @@ export async function createBooking({
   const encryptedPhone = encryptPiiText(customerPhone)
   const { rows } = await db.query(
     `
+      WITH inserted AS (
       INSERT INTO bookings (
         id,
         customer_name,
@@ -380,6 +384,10 @@ export async function createBooking({
       )
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
       RETURNING id, customer_name, customer_name_enc, customer_email, customer_email_enc, customer_phone, customer_phone_enc, service_name, stylist_id, starts_at, duration_minutes, service_items_json, total_amount, discount_amount, payable_amount, actual_start_at, completed_at, overtime_minutes, penalty_amount, invoice_number, status, created_by, created_at, updated_at
+      )
+      SELECT inserted.*, u.name AS stylist_name
+      FROM inserted
+      LEFT JOIN users u ON u.id = inserted.stylist_id
     `,
     [
       id ?? uuid(),
@@ -404,8 +412,7 @@ export async function createBooking({
     ]
   )
   if (!rows[0]) return null
-  const { rows: stylistRows } = await db.query("SELECT name FROM users WHERE id = $1 LIMIT 1", [rows[0].stylist_id])
-  return toBookingDto({ ...rows[0], stylist_name: stylistRows[0]?.name ?? null })
+  return toBookingDto(rows[0])
 }
 
 /**
@@ -716,24 +723,24 @@ export async function updateServiceCatalogItem({
 
 export async function upsertServiceDiscounts(items) {
   // One transaction: a failure part-way used to leave some services discounted and others not.
-  await withTransaction(async client => {
-    for (const item of items) {
-      await client.query(
-        `
-          UPDATE service_catalog
-          SET discount_percent = $2, updated_at = NOW()
-          WHERE id = $1
-        `,
-        [item.id, Number(item.discountPercent ?? 0)]
-      )
-    }
-  })
+  // A single UPDATE ... FROM unnest() is atomic on its own and costs one round trip.
+  if (Array.isArray(items) && items.length) {
+    await pool.query(
+      `
+        UPDATE service_catalog sc
+        SET discount_percent = d.discount_percent, updated_at = NOW()
+        FROM unnest($1::uuid[], $2::numeric[]) AS d(id, discount_percent)
+        WHERE sc.id = d.id
+      `,
+      [items.map(item => item.id), items.map(item => Number(item.discountPercent ?? 0))]
+    )
+  }
   await invalidateCatalogCaches()
 }
 
 export async function findAvailableStylistsForServices({ serviceIds, startsAt, durationMinutes, customerGender, db = pool, excludeBookingId = null }) {
   const mins = Number(durationMinutes ?? 45)
-  const slotBufferMinutes = Number(process.env.BOOKING_SLOT_BUFFER_MINUTES ?? 0)
+  const slotBufferMinutes = getSlotBufferMinutes()
   const normalizedGender = `${customerGender ?? "UNSPECIFIED"}`.trim().toUpperCase()
   const allowedSegments = normalizedGender === "FEMALE" ? ["WOMEN_ONLY", "UNISEX"] : normalizedGender === "MALE" ? ["MEN_ONLY", "UNISEX"] : ["UNISEX", "MEN_ONLY", "WOMEN_ONLY"]
   const { rows } = await db.query(
@@ -770,9 +777,11 @@ export async function findAvailableStylistsForServices({ serviceIds, startsAt, d
                 b.starts_at + make_interval(mins => b.duration_minutes + $4::int),
                 '[)'
               )
+              -- Only the existing booking is widened by the buffer: widening both sides
+              -- demanded a gap of twice the configured buffer.
               && tstzrange(
-                $2::timestamptz - make_interval(mins => $4::int),
-                $2::timestamptz + make_interval(mins => $3::int + $4::int),
+                $2::timestamptz,
+                $2::timestamptz + make_interval(mins => $3::int),
                 '[)'
               )
               AND b.status IN ('PENDING','CONFIRMED','STARTED')
@@ -1420,19 +1429,12 @@ export async function getPaymentHistoryById(paymentId, db = pool) {
  *   else can use the shared pool.
  */
 export async function ensureStylistProfilesForActiveStaff(db = pool) {
-  const { rows: stylistRows } = await db.query(`
-    SELECT id
+  // One set-based statement instead of a SELECT plus one INSERT round trip per stylist.
+  await db.query(`
+    INSERT INTO stylist_profiles (stylist_id, target_segment)
+    SELECT id, 'UNISEX'
     FROM users
     WHERE role = 'STAFF' AND account_status = 'ACTIVE'
+    ON CONFLICT (stylist_id) DO NOTHING
   `)
-  for (const stylist of stylistRows) {
-    await db.query(
-      `
-        INSERT INTO stylist_profiles (stylist_id, target_segment)
-        VALUES ($1, 'UNISEX')
-        ON CONFLICT (stylist_id) DO NOTHING
-      `,
-      [stylist.id]
-    )
-  }
 }

@@ -1,0 +1,18 @@
+# Allowlist: the image needs only the API source and the dependency manifests. Everything
+# else (.env, credentials/, backups/, *.local.* QA/Razorpay accounts, test/, scripts/,
+# deploy/, .git) stays out, so a secret added to the repo root later can never be baked into
+# an image by accident. Runtime config and secrets are injected by deploy.sh (env-file and a
+# read-only /run/secrets mount).
+*
+!package.json
+!package-lock.json
+!src/
+
+# Defence in depth inside the allowed paths.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.local.*
+**/node_modules
+**/.DS_Store

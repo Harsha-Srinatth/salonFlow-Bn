@@ -1,7 +1,7 @@
 import crypto from "node:crypto"
 
 import { cachedRead, onCacheInvalidated } from "../lib/cache.js"
-import { tryAcquireSlot } from "../lib/redis.js"
+import { getRedisCommandClient, tryAcquireSlot } from "../lib/redis.js"
 import { notifyUser, pruneOldNotifications } from "../notifications/service.js"
 import { buildQueueProjection } from "./estimator.js"
 import {
@@ -47,7 +47,39 @@ let lastBroadcastDigest = null
 onCacheInvalidated(QUEUE_ROWS_CACHE_KEY, () => {
   projectionMemo = { key: null, value: null }
   lastBroadcastDigest = null
+  getRedisCommandClient()?.del(QUEUE_BROADCAST_DIGEST_KEY).catch(() => {})
 })
+
+/**
+ * The broadcast slot rotates between instances, so "what was pushed last" has to be fleet-wide:
+ * with a per-process digest, instance A (last pushed X) could skip pushing X again after
+ * instance B pushed Y, leaving every client on a stale board. With Redis the digest lives there;
+ * without it there is one instance and the local copy is the fleet's.
+ */
+const QUEUE_BROADCAST_DIGEST_KEY = `${QUEUE_BROADCAST_SLOT_KEY}:digest`
+const BROADCAST_DIGEST_TTL_MS = 10 * 60 * 1000
+
+async function readLastBroadcastDigest() {
+  const client = getRedisCommandClient()
+  if (!client) return lastBroadcastDigest
+  try {
+    return await client.get(QUEUE_BROADCAST_DIGEST_KEY)
+  } catch {
+    // Unknown: broadcast rather than risk leaving clients on a stale board.
+    return null
+  }
+}
+
+async function writeLastBroadcastDigest(digest) {
+  lastBroadcastDigest = digest
+  const client = getRedisCommandClient()
+  if (!client) return
+  try {
+    await client.set(QUEUE_BROADCAST_DIGEST_KEY, digest, "PX", BROADCAST_DIGEST_TTL_MS)
+  } catch {
+    // Best effort: the next tick simply re-broadcasts.
+  }
+}
 
 function formatNotifyTime(iso) {
   try {
@@ -289,8 +321,8 @@ export async function broadcastQueueSnapshot({ publish }) {
 
   const board = await getPublicQueueBoard()
   const digest = digestOf(board)
-  if (digest === lastBroadcastDigest) return null
-  lastBroadcastDigest = digest
+  if (digest === (await readLastBroadcastDigest())) return null
+  await writeLastBroadcastDigest(digest)
   publish(board)
   return board
 }

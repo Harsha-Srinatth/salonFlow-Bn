@@ -265,23 +265,34 @@ export async function sendCampaign(id, config = emailConfig()) {
     )
     if (!rowCount) throw fail("This campaign has already been sent or cancelled.", 409)
     const { where, values } = audienceQuery(normalizeAudience(row.audience))
-    const { rows: recipients } = await client.query(`SELECT u.id, u.email FROM users u WHERE ${where}`, values)
-    const payload = campaignPayload(row, config)
-    for (const recipient of recipients) {
-      await enqueueEmail(client, {
-        template: "promotional",
-        category: CATEGORY_MARKETING,
-        recipient: recipient.email,
-        dedupeKey: `campaign:${row.id}:user:${recipient.id}`,
-        userId: recipient.id,
-        campaignId: row.id,
-        payload,
-      })
-    }
-    await client.query(`UPDATE email_campaigns SET recipient_count = $2 WHERE id = $1`, [id, recipients.length])
+    // One set-based INSERT ... SELECT instead of a round trip per recipient: a large audience
+    // used to hold this transaction (and the campaign row lock) open for minutes.
+    const params = [...values, JSON.stringify(campaignPayload(row, config)), row.id, config.worker?.maxAttempts ?? emailConfig().worker.maxAttempts]
+    const payloadParam = `$${values.length + 1}`
+    const campaignParam = `$${values.length + 2}`
+    const attemptsParam = `$${values.length + 3}`
+    const { rows: counted } = await client.query(
+      `WITH audience AS (
+         SELECT u.id, lower(btrim(u.email)) AS email FROM users u WHERE ${where}
+       ), queued AS (
+         INSERT INTO email_messages (id, dedupe_key, template, category, recipient, user_id, campaign_id, payload, scheduled_for, next_attempt_at, max_attempts)
+         SELECT gen_random_uuid(), 'campaign:' || ${campaignParam}::uuid::text || ':user:' || a.id::text, 'promotional', '${CATEGORY_MARKETING}',
+                a.email, a.id, ${campaignParam}::uuid, ${payloadParam}::jsonb, NOW(), NOW(), ${attemptsParam}::int
+           FROM audience a
+          WHERE position('@' in a.email) > 0
+         ON CONFLICT (dedupe_key) DO UPDATE
+           SET status = 'PENDING', attempts = 0, next_attempt_at = EXCLUDED.next_attempt_at, last_error = NULL, updated_at = NOW()
+           WHERE email_messages.status = 'CANCELLED'
+         RETURNING 1
+       )
+       SELECT (SELECT COUNT(*)::int FROM audience) AS recipients`,
+      params
+    )
+    const recipients = counted[0]?.recipients ?? 0
+    await client.query(`UPDATE email_campaigns SET recipient_count = $2 WHERE id = $1`, [id, recipients])
     await client.query("COMMIT")
     kickEmailWorker()
-    return { recipients: recipients.length }
+    return { recipients }
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {})
     throw error
@@ -290,14 +301,46 @@ export async function sendCampaign(id, config = emailConfig()) {
   }
 }
 
-/** Stops anything still queued. Messages already sent cannot be recalled. */
+/**
+ * Stops anything still queued. Messages already sent cannot be recalled. Runs in one
+ * transaction with the campaign row locked, so it cannot interleave with `sendCampaign`; a
+ * campaign whose every message already went out stays as it is instead of reading CANCELLED.
+ */
 export async function cancelCampaign(id) {
-  await getCampaign(id)
-  await pool.query(`UPDATE email_campaigns SET status = 'CANCELLED', updated_at = NOW() WHERE id = $1`, [id])
-  const { rowCount } = await pool.query(
-    `UPDATE email_messages SET status = 'CANCELLED', last_error = 'campaign cancelled', updated_at = NOW()
-      WHERE campaign_id = $1 AND status = 'PENDING'`,
-    [id]
-  )
-  return { cancelled: rowCount }
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+    const { rows } = await client.query(`SELECT status FROM email_campaigns WHERE id = $1 FOR UPDATE`, [id])
+    if (!rows[0]) throw fail("Campaign not found", 404)
+    const status = rows[0].status
+    if (status === "CANCELLED") {
+      await client.query("COMMIT")
+      return { cancelled: 0 }
+    }
+    const { rowCount } = await client.query(
+      `UPDATE email_messages SET status = 'CANCELLED', last_error = 'campaign cancelled', updated_at = NOW()
+        WHERE campaign_id = $1 AND status = 'PENDING'`,
+      [id]
+    )
+    let markCancelled = status === "DRAFT" || rowCount > 0
+    if (!markCancelled) {
+      const { rows: inFlight } = await client.query(
+        `SELECT EXISTS (SELECT 1 FROM email_messages WHERE campaign_id = $1 AND status = 'SENDING') AS busy,
+                EXISTS (SELECT 1 FROM email_messages WHERE campaign_id = $1) AS any`,
+        [id]
+      )
+      // Nothing queued and nothing in flight: it was fully sent (leave it), or it had no audience.
+      markCancelled = inFlight[0].busy || !inFlight[0].any
+    }
+    if (markCancelled) {
+      await client.query(`UPDATE email_campaigns SET status = 'CANCELLED', updated_at = NOW() WHERE id = $1`, [id])
+    }
+    await client.query("COMMIT")
+    return { cancelled: rowCount }
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {})
+    throw error
+  } finally {
+    client.release()
+  }
 }

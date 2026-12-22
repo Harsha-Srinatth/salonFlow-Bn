@@ -79,7 +79,7 @@ import {
   lockStylistSchedule,
 } from "./repository.js"
 
-import { SLOT_STEP_MINUTES } from "./constants.js"
+import { SLOT_STEP_MINUTES, getSlotBufferMinutes } from "./constants.js"
 import { getSalonHours, minutesToLabel } from "../business/service.js"
 const NOTIFY_TIMEZONE = process.env.SALON_TIMEZONE ?? "Asia/Kolkata"
 
@@ -580,10 +580,13 @@ export async function listAvailableSlots({ serviceIds, date, customerGender, var
   const leaves = await listLeavesForStylistsOnDate({ stylistIds, date })
   const onLeaveSet = new Set(leaves.map(item => item.stylist_id))
   const byStylist = new Map()
+  // Same gap the booking-time check (findAvailableStylistsForServices) enforces; without it the
+  // list offered slots that were then refused at checkout.
+  const bufferMs = getSlotBufferMinutes() * 60 * 1000
   for (const booking of booked) {
     const list = byStylist.get(booking.stylist_id) ?? []
-    const start = new Date(booking.starts_at).getTime()
-    const end = start + Number(booking.duration_minutes ?? 0) * 60 * 1000
+    const start = new Date(booking.starts_at).getTime() - bufferMs
+    const end = new Date(booking.starts_at).getTime() + Number(booking.duration_minutes ?? 0) * 60 * 1000 + bufferMs
     list.push({ start, end })
     byStylist.set(booking.stylist_id, list)
   }
@@ -663,7 +666,7 @@ export async function updateAdminServiceDiscounts({ items, actorUserId }) {
     discountPercent: Number(item?.discountPercent ?? 0),
   }))
   for (const item of normalized) {
-    if (!item.id) throw Object.assign(new Error("Service id is required"), { code: "BAD_REQUEST" })
+    if (!item.id || !UUID_PATTERN.test(item.id)) throw Object.assign(new Error("Service id is required"), { code: "BAD_REQUEST" })
     if (!Number.isFinite(item.discountPercent) || item.discountPercent < 0 || item.discountPercent > 100) {
       throw Object.assign(new Error("Discount percent must be between 0 and 100"), { code: "BAD_REQUEST" })
     }
@@ -1068,6 +1071,8 @@ const HHMM = /^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$/
 
 /** The id must be an existing stylist; anything else is a 404, not a foreign-key 500. */
 async function assertStylistExists(stylistId) {
+  // A malformed id would otherwise reach the ::uuid comparison and surface as a 500.
+  if (!UUID_PATTERN.test(`${stylistId ?? ""}`)) throw Object.assign(new Error("Stylist not found"), { code: "NOT_FOUND" })
   const { rows } = await pool.query(`SELECT 1 FROM users WHERE id = $1 AND role = 'STAFF'`, [stylistId])
   if (!rows[0]) throw Object.assign(new Error("Stylist not found"), { code: "NOT_FOUND" })
 }
@@ -1086,12 +1091,24 @@ export async function upsertAdminStylistShift({ stylistId, shiftStart, shiftEnd,
 
 export async function addAdminStylistLeave({ stylistId, leaveStart, leaveEnd, note, actorUserId }) {
   if (!stylistId || !leaveStart || !leaveEnd) throw Object.assign(new Error("stylistId, leaveStart and leaveEnd are required"), { code: "BAD_REQUEST" })
-  const start = new Date(leaveStart)
-  const end = new Date(leaveEnd)
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw Object.assign(new Error("Leave dates are not valid"), { code: "BAD_REQUEST" })
-  if (end <= start) throw Object.assign(new Error("Leave must end after it starts"), { code: "BAD_REQUEST" })
+  // Leave is stored as salon calendar DATEs. A bare "YYYY-MM-DD" is already one; a timestamp is
+  // converted in the salon's timezone. `new Date("2026-01-05")` is UTC midnight, so the old check
+  // compared instants and rejected a one-day leave (start === end) as "ends before it starts".
+  const toSalonDate = value => {
+    const text = `${value ?? ""}`.trim()
+    if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+      const probe = new Date(`${text}T00:00:00Z`)
+      return Number.isNaN(probe.getTime()) || probe.toISOString().slice(0, 10) !== text ? null : text
+    }
+    const parsed = new Date(text)
+    return Number.isNaN(parsed.getTime()) ? null : salonDateString(parsed)
+  }
+  const startDate = toSalonDate(leaveStart)
+  const endDate = toSalonDate(leaveEnd)
+  if (!startDate || !endDate) throw Object.assign(new Error("Leave dates are not valid"), { code: "BAD_REQUEST" })
+  if (endDate < startDate) throw Object.assign(new Error("Leave must end on or after the day it starts"), { code: "BAD_REQUEST" })
   await assertStylistExists(stylistId)
-  const leave = await createStylistLeave({ stylistId, leaveStart, leaveEnd, note, createdBy: actorUserId })
+  const leave = await createStylistLeave({ stylistId, leaveStart: startDate, leaveEnd: endDate, note, createdBy: actorUserId })
   auditAuthAsync("auth", "admin_leave_created", { adminUserId: actorUserId, stylistId })
   return leave
 }
@@ -1319,10 +1336,10 @@ async function rescheduleBooking({ bookingId, payload, actorUserId }) {
           await client.query(
             `SELECT 1 FROM bookings b
              WHERE b.stylist_id = $1 AND b.id <> $2 AND b.status IN ('PENDING','CONFIRMED','STARTED')
-               AND tstzrange(b.starts_at, b.starts_at + make_interval(mins => b.duration_minutes), '[)')
+               AND tstzrange(b.starts_at - make_interval(mins => $5::int), b.starts_at + make_interval(mins => b.duration_minutes + $5::int), '[)')
                    && tstzrange($3::timestamptz, $3::timestamptz + make_interval(mins => $4::int), '[)')
              LIMIT 1`,
-            [stylistId, bookingId, startsAt.toISOString(), current.durationMinutes]
+            [stylistId, bookingId, startsAt.toISOString(), current.durationMinutes, getSlotBufferMinutes()]
           )
         ).rows.length
     if (!free) throw fail("Selected stylist cannot perform this service at selected slot")
@@ -1462,7 +1479,7 @@ export async function getCustomerCancellationPreview({ bookingId, actorUser }) {
     }
   }
   const refundPreview = computeCancellationRefund({
-    payableAmount: booking.payableAmount,
+    payableAmount: booking.paidAmount ?? booking.payableAmount,
     startsAt: booking.startsAt,
   })
   return {
@@ -1524,8 +1541,10 @@ async function cancelBookingWithRefund({ bookingId, actorUserId, authorize, audi
         stylistFreedImmediately: true,
       }
     } else {
+      // Tiered on what the salon actually holds (collected minus already refunded), not the
+      // list payable amount: a partly refunded or unpaid booking must not refund money never held.
       refundPreview = computeCancellationRefund({
-        payableAmount: booking.payableAmount,
+        payableAmount: booking.paidAmount ?? booking.payableAmount,
         startsAt: booking.startsAt,
       })
     }

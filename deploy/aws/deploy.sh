@@ -49,6 +49,9 @@ aws ecr get-login-password --region "$REGION" | docker login --username AWS --pa
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
 docker network inspect sahasra >/dev/null 2>&1 || docker network create sahasra
 
+# Stop gracefully first: SIGTERM lets server.js drain in-flight requests and sockets (it exits
+# within SHUTDOWN_TIMEOUT_MS); `rm -f` alone sends SIGKILL and drops them.
+docker stop -t 15 sahasra-api >/dev/null 2>&1 || true
 docker rm -f sahasra-api >/dev/null 2>&1 || true
 docker run -d --name sahasra-api --network sahasra --restart unless-stopped \
   --env-file "$APP_DIR/api.env" \

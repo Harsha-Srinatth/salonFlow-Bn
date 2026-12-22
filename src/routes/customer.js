@@ -87,6 +87,8 @@ router.get("/offers", async (req, res) => {
   try {
     const segment = req.appUser?.membershipSegment ?? (await getMembershipSegmentForUser(req.appUser?.id))
     const offers = await getCustomerOffersForUser({ membershipSegment: segment })
+    // Per-membership view; only an admin edit changes it, so a short private reuse is safe.
+    res.set("Cache-Control", "private, max-age=30, stale-while-revalidate=120")
     return res.json(offers)
   } catch (error) {
     console.error("Failed to load customer offers", error)

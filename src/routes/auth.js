@@ -4,6 +4,7 @@
  * after repeated bad passwords (`lib/login-lockout.js`), structured audit lines (`lib/audit-log.js`), and a shared sign-in flow.
  */
 import express from "express"
+import admin from "firebase-admin"
 import { randomBytes } from "node:crypto"
 import { pool } from "../lib/db-pool.js"
 import { getClientIp } from "../lib/client-ip.js"
@@ -363,17 +364,35 @@ async function handlePostSession(req, res) {
     // password_hash, which cannot tell a Google customer apart from one whose
     // password was never set — see lib/auth-provider.js.
     const authProvider = resolveSignupAuthProvider(firebase, { hasPassword: Boolean(signupPasswordHash) })
-    const { rows } = await pool.query(
-      `
-        INSERT INTO users (
-          name, email, phone, gender, firebase_uid, role, latitude, longitude, account_status,
-          email_verified, phone_verified, password_hash, auth_provider
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 'ACTIVE', TRUE, $9, $7, $8)
-        RETURNING ${USER_PROFILE_COLUMNS}
-      `,
-      [requestedName, resolvedEmail, resolvedPhone, requestedGender, firebase.uid, requestedRole, signupPasswordHash, authProvider, Boolean(verifiedPhone)]
-    )
+    let rows
+    try {
+      ;({ rows } = await pool.query(
+        `
+          INSERT INTO users (
+            name, email, phone, gender, firebase_uid, role, latitude, longitude, account_status,
+            email_verified, phone_verified, password_hash, auth_provider
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 'ACTIVE', TRUE, $9, $7, $8)
+          RETURNING ${USER_PROFILE_COLUMNS}
+        `,
+        [requestedName, resolvedEmail, resolvedPhone, requestedGender, firebase.uid, requestedRole, signupPasswordHash, authProvider, Boolean(verifiedPhone)]
+      ))
+    } catch (error) {
+      if (error?.code !== "23505") throw error
+      // Lost a race with a simultaneous registration (double submit, two tabs, or another
+      // person). If the winner was this same Firebase identity, the account now exists and the
+      // sync simply succeeded; otherwise name the field that collided, as the pre-checks do.
+      const winner = await findDbUser({ firebaseUid: firebase.uid })
+      if (winner) {
+        auditAuthAsync("auth", "session_register_race_resolved", { ip, userId: winner.id, firebaseUid: firebase.uid })
+        return res.json({ user: toAppUserDto(winner) })
+      }
+      const constraint = `${error.constraint ?? ""}`
+      auditAuthAsync("auth", "session_register_denied", { ip, reason: "unique_violation", constraint, firebaseUid: firebase.uid })
+      if (constraint.includes("phone")) return res.status(409).json({ error: "PHONE_IN_USE" })
+      if (constraint.includes("email")) return res.status(409).json({ error: "EMAIL_IN_USE" })
+      return res.status(409).json({ error: "ACCOUNT_EXISTS" })
+    }
     auditAuthAsync("auth", "session_register_success", {
       ip,
       userId: rows[0].id,
@@ -589,7 +608,7 @@ async function handleAppLogin(req, res) {
   }
   const { rows } = await pool.query(
     `
-      SELECT ${USER_PROFILE_COLUMNS}, password_hash, pending_email_signup_at
+      SELECT ${USER_PROFILE_COLUMNS}, password_hash, pending_email_signup_at, app_session_epoch
       FROM users
       WHERE lower(btrim(email)) = $1
       LIMIT 1
@@ -641,8 +660,8 @@ async function handleAppLogin(req, res) {
     }
   }
   await clearPasswordLoginFailures(ip, normalizedEmail)
-  const { rows: epochRows } = await pool.query("SELECT app_session_epoch FROM users WHERE id = $1", [user.id])
-  const accessToken = await signStaffAccessToken(user.id, undefined, { sessionEpoch: Number(epochRows[0]?.app_session_epoch ?? 0) })
+  // The epoch was read with the row above; a separate round trip per login bought nothing.
+  const accessToken = await signStaffAccessToken(user.id, undefined, { sessionEpoch: Number(user.app_session_epoch ?? 0) })
   auditAuthAsync("auth", "login_success", {
     ip,
     userId: user.id,
@@ -785,10 +804,14 @@ async function handleRequestPasswordReset(req, res) {
       emailHint: `${normalized.slice(0, 2)}…`,
       message,
     })
+    // Firebase's own message can name server configuration ("FIREBASE_WEB_API_KEY is not set"),
+    // so it stays in the audit line above; the client gets a generic answer.
     return res.status(502).json({
       ok: false,
-      error: message,
-      hint: "Check Firebase Authorized domains include your continueUrl host (e.g. localhost). Template Action URL must match.",
+      error: "Could not send the reset email right now. Please try again.",
+      ...(isProduction
+        ? {}
+        : { hint: "Check Firebase Authorized domains include your continueUrl host (e.g. localhost). Template Action URL must match." }),
     })
   }
 }
@@ -801,57 +824,86 @@ async function handleRequestPasswordReset(req, res) {
  */
 async function handleCompleteDbPasswordReset(req, res) {
   const ip = getClientIp(req)
-  try {
-    const { oobCode, newPassword } = req.body ?? {}
-    const code = `${oobCode ?? ""}`.trim()
-    if (!code) return res.status(400).json({ error: "Reset code is required" })
-    if (!newPassword || `${newPassword}`.length < 8 || Buffer.byteLength(`${newPassword}`) > 72) {
-      return res.status(400).json({ error: "Password must be between 8 and 72 characters" })
-    }
-    const { email } = await verifyPasswordResetOobCode(code)
-    const hashedPassword = await hashPassword(`${newPassword}`)
-    const lookupEmail = normalizeEmailForLookup(email)
-    const { rows } = await pool.query(
-      `
-        SELECT id FROM users
-        WHERE lower(btrim(email)) = $1
-        LIMIT 1
-      `,
-      [lookupEmail]
-    )
-    const row = rows[0]
-    if (!row) {
-      auditAuthAsync("auth", "password_reset_complete_failure", { ip, reason: "no_db_user", emailHint: `${lookupEmail.slice(0, 2)}…` })
-      return res.status(404).json({ error: "No app account found for this email" })
-    }
-    const updateResult = await pool.query(
-      `
-        UPDATE users
-        SET password_hash = $2, auth_provider = $3,
-            app_session_epoch = app_session_epoch + 1, staff_session_jti = NULL, updated_at = NOW()
-        WHERE id = $1
-      `,
-      // A reset is what someone does after a password leak: sessions signed in under the old
-      // password (including a stolen cookie) are revoked, as the emailed-link reset already does.
-      // Setting a password is what makes an account a password account. A Google
-      // customer who comes through this flow to add one must stop being told to
-      // sign in with Google, and a row still labelled UNKNOWN is now answerable.
-      [row.id, hashedPassword, AUTH_PROVIDER_PASSWORD]
-    )
-    if (updateResult.rowCount !== 1) {
-      auditAuthAsync("auth", "password_reset_complete_failure", { ip, reason: "update_rowcount", userId: row.id, rowCount: updateResult.rowCount })
-      return res.status(500).json({ error: "Could not persist new password" })
-    }
-    // Sessions were revoked above; live sockets opened under them go too, not at the next sweep.
-    disconnectUserSockets(row.id)
-    const disposableFirebasePassword = randomBytes(24).toString("base64url")
-    await consumePasswordResetOobWithPassword(code, disposableFirebasePassword)
-    auditAuthAsync("auth", "password_reset_complete_success", { ip, userId: row.id, emailHint: `${lookupEmail.slice(0, 2)}…` })
-    return res.json({ success: true })
-  } catch (error) {
-    auditAuthAsync("auth", "password_reset_complete_failure", { ip, message: error instanceof Error ? error.message : "error" })
-    return res.status(400).json({ error: error instanceof Error ? error.message : "Could not reset password" })
+  const { oobCode, newPassword } = req.body ?? {}
+  const code = `${oobCode ?? ""}`.trim()
+  if (!code) return res.status(400).json({ error: "Reset code is required" })
+  if (!newPassword || `${newPassword}`.length < 8 || Buffer.byteLength(`${newPassword}`) > 72) {
+    return res.status(400).json({ error: "Password must be between 8 and 72 characters" })
   }
+  // Firebase's messages (EXPIRED_OOB_CODE, "FIREBASE_WEB_API_KEY is not set", ...) are for the
+  // audit log, not the customer: a refused code gets one friendly answer, an outage another.
+  const firebaseFailure = (stage, error) => {
+    const rejected = error?.firebaseRejected === true || (stage === "verify" && error?.firebaseRejected === undefined)
+    auditAuthAsync("auth", "password_reset_complete_failure", {
+      ip,
+      reason: rejected ? `${stage}_rejected` : `${stage}_unavailable`,
+      message: error instanceof Error ? error.message : "error",
+    })
+    return rejected
+      ? res.status(400).json({ error: "This reset link is invalid or has expired. Please request a new one." })
+      : res.status(502).json({ error: "Could not reset your password right now. Please try again." })
+  }
+  let email
+  try {
+    ;({ email } = await verifyPasswordResetOobCode(code))
+  } catch (error) {
+    return firebaseFailure("verify", error)
+  }
+  const lookupEmail = normalizeEmailForLookup(email)
+  const { rows } = await pool.query(
+    `
+      SELECT id, firebase_uid FROM users
+      WHERE lower(btrim(email)) = $1
+      LIMIT 1
+    `,
+    [lookupEmail]
+  )
+  const row = rows[0]
+  if (!row) {
+    auditAuthAsync("auth", "password_reset_complete_failure", { ip, reason: "no_db_user", emailHint: `${lookupEmail.slice(0, 2)}…` })
+    return res.status(404).json({ error: "No app account found for this email" })
+  }
+  const hashedPassword = await hashPassword(`${newPassword}`)
+  // Burn the code first. Firebase lets exactly one resetPassword call consume an OOB code, so
+  // this is the gate that stops two simultaneous submits (or a replayed request) from both
+  // writing a password: the loser is refused here, before it touches Postgres. If the write
+  // below then fails the link is spent and the old password still works; the user asks again.
+  try {
+    await consumePasswordResetOobWithPassword(code, randomBytes(24).toString("base64url"))
+  } catch (error) {
+    return firebaseFailure("consume", error)
+  }
+  const updateResult = await pool.query(
+    `
+      UPDATE users
+      SET password_hash = $2, auth_provider = $3,
+          app_session_epoch = app_session_epoch + 1, staff_session_jti = NULL, updated_at = NOW()
+      WHERE id = $1
+    `,
+    // A reset is what someone does after a password leak: sessions signed in under the old
+    // password (including a stolen cookie) are revoked, as the emailed-link reset already does.
+    // Setting a password is what makes an account a password account. A Google
+    // customer who comes through this flow to add one must stop being told to
+    // sign in with Google, and a row still labelled UNKNOWN is now answerable.
+    [row.id, hashedPassword, AUTH_PROVIDER_PASSWORD]
+  )
+  if (updateResult.rowCount !== 1) {
+    auditAuthAsync("auth", "password_reset_complete_failure", { ip, reason: "update_rowcount", userId: row.id, rowCount: updateResult.rowCount })
+    return res.status(500).json({ error: "Could not save your new password. Please request a new reset link." })
+  }
+  // Sessions were revoked above; live sockets opened under them go too, not at the next sweep.
+  disconnectUserSockets(row.id)
+  // Firebase sessions too (Google / phone sign-in keep minting ID tokens from a refresh token),
+  // as the emailed-link reset in auth/email-accounts.js does.
+  if (row.firebase_uid) {
+    admin
+      .auth()
+      .revokeRefreshTokens(row.firebase_uid)
+      .catch(error => console.error("revoke_firebase_sessions_failed", { error: error?.message }))
+  }
+  await clearPasswordLoginFailures(ip, lookupEmail)
+  auditAuthAsync("auth", "password_reset_complete_success", { ip, userId: row.id, emailHint: `${lookupEmail.slice(0, 2)}…` })
+  return res.json({ success: true })
 }
 
 /**

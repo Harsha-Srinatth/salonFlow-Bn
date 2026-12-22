@@ -156,6 +156,10 @@ export const ensureLoyaltySchema = createSchemaEnsurer({
     // `bookings` lives outside the Drizzle schema, so this column carries no FK.
     await client.query(`ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS booking_id UUID`)
     await client.query(`CREATE INDEX IF NOT EXISTS wallet_tx_user_idx ON wallet_transactions(user_id, created_at DESC)`)
+    // Referral accrual/reversal/payout all filter by referral_id; without this each is a full scan.
+    await client.query(
+      `CREATE INDEX IF NOT EXISTS wallet_tx_referral_idx ON wallet_transactions(referral_id) WHERE referral_id IS NOT NULL`
+    )
     await client.query(`
       CREATE TABLE IF NOT EXISTS loyalty_settings (
         id UUID PRIMARY KEY,
@@ -644,52 +648,73 @@ export async function rewardReferralIfEligible({ userId }) {
 }
 
 /**
- * Pays out one approved referral: moves the pending wallet entries to COMPLETED
- * and only then adds to the spendable balance, so the ledger and the balance can
- * never disagree.
+ * Pays out one approved referral inside the caller's transaction. The credit is
+ * driven by the ledger: exactly the PENDING rows this call moves to COMPLETED
+ * are added to the spendable balance, so the ledger and the balance can never
+ * disagree (even if `reward_amount` was edited or no rows were ever accrued).
+ *
+ * @returns {Promise<null | { referral: object, referrerAmount: number, welcomeAmount: number }>}
  */
-async function settleApprovedReferral(referral) {
-  const rewardAmount = Number(referral.reward_amount ?? 0)
-  const welcomeAmount = Number(referral.welcome_points ?? 0)
-  await withTransaction(async client => {
-    const { rowCount } = await client.query(
-      `UPDATE referrals SET status = 'REWARDED', reward_given = TRUE, rewarded_at = NOW(), updated_at = NOW() WHERE id = $1 AND status = 'APPROVED'`,
-      [referral.id]
-    )
-    // Lost the race to another instance's sweep — it is paying this one out.
-    if (!rowCount) return
-    await client.query(
-      `UPDATE wallet_transactions SET status = 'COMPLETED' WHERE referral_id = $1 AND status = 'PENDING'`,
-      [referral.id]
-    )
-    if (rewardAmount > 0) {
-      await client.query(`UPDATE users SET wallet_balance = wallet_balance + $2 WHERE id = $1`, [
-        referral.referrer_id,
-        rewardAmount,
-      ])
-    }
-    if (welcomeAmount > 0) {
-      await client.query(`UPDATE users SET wallet_balance = wallet_balance + $2 WHERE id = $1`, [
-        referral.referred_user_id,
-        welcomeAmount,
-      ])
-    }
-  })
+async function payoutApprovedReferralTx(client, referralId) {
+  const { rows } = await client.query(
+    `UPDATE referrals SET status = 'REWARDED', reward_given = TRUE, rewarded_at = NOW(), updated_at = NOW() WHERE id = $1 AND status = 'APPROVED' RETURNING *`,
+    [referralId]
+  )
+  // Lost the race to another instance's sweep — it is paying this one out.
+  const referral = rows[0]
+  if (!referral) return null
+  const { rows: credited } = await client.query(
+    `
+      WITH done AS (
+        UPDATE wallet_transactions SET status = 'COMPLETED'
+        WHERE referral_id = $1 AND status = 'PENDING'
+        RETURNING user_id, type, amount
+      ),
+      totals AS (
+        SELECT user_id, SUM(CASE WHEN type = 'CREDIT' THEN amount ELSE -amount END)::bigint AS total
+        FROM done
+        GROUP BY user_id
+      )
+      UPDATE users u
+      SET wallet_balance = u.wallet_balance + t.total
+      FROM totals t
+      WHERE u.id = t.user_id AND t.total <> 0
+      RETURNING u.id AS user_id, t.total
+    `,
+    [referralId]
+  )
+  const paidTo = userId => credited.filter(row => row.user_id === userId).reduce((sum, row) => sum + Number(row.total ?? 0), 0)
+  return { referral, referrerAmount: paidTo(referral.referrer_id), welcomeAmount: paidTo(referral.referred_user_id) }
+}
 
-  notifyUser({
-    userId: referral.referrer_id,
-    type: "REFERRAL_REWARDED",
-    title: "Referral reward credited!",
-    body: `Rs ${rewardAmount} is now available in your wallet — thanks for the referral.`,
-    data: { referralId: referral.id },
-  }).catch(error => console.error("notify_referral_reward_referrer_failed", error))
-  notifyUser({
-    userId: referral.referred_user_id,
-    type: "REFERRAL_REWARDED",
-    title: "Welcome bonus credited!",
-    body: `Rs ${welcomeAmount} welcome bonus is now available in your wallet.`,
-    data: { referralId: referral.id },
-  }).catch(error => console.error("notify_referral_reward_referred_failed", error))
+function notifyReferralPayout(payout) {
+  if (!payout) return
+  const { referral, referrerAmount, welcomeAmount } = payout
+  if (referrerAmount > 0) {
+    notifyUser({
+      userId: referral.referrer_id,
+      type: "REFERRAL_REWARDED",
+      title: "Referral reward credited!",
+      body: `Rs ${referrerAmount} is now available in your wallet — thanks for the referral.`,
+      data: { referralId: referral.id },
+    }).catch(error => console.error("notify_referral_reward_referrer_failed", error))
+  }
+  if (welcomeAmount > 0) {
+    notifyUser({
+      userId: referral.referred_user_id,
+      type: "REFERRAL_REWARDED",
+      title: "Welcome bonus credited!",
+      body: `Rs ${welcomeAmount} welcome bonus is now available in your wallet.`,
+      data: { referralId: referral.id },
+    }).catch(error => console.error("notify_referral_reward_referred_failed", error))
+  }
+}
+
+/** Pays out one approved referral in its own transaction (sweep path). */
+async function settleApprovedReferral(referral) {
+  const payout = await withTransaction(client => payoutApprovedReferralTx(client, referral.id))
+  notifyReferralPayout(payout)
+  return payout
 }
 
 /**
@@ -752,8 +777,7 @@ export async function runReferralSettlementSweep() {
   const { rows: approved } = await pool.query(`SELECT * FROM referrals WHERE status = 'APPROVED' LIMIT 200`)
   for (const referral of approved) {
     try {
-      await settleApprovedReferral(referral)
-      result.paid += 1
+      if (await settleApprovedReferral(referral)) result.paid += 1
     } catch (error) {
       console.error("referral_payout_failed", { referralId: referral.id, error })
     }
@@ -762,30 +786,80 @@ export async function runReferralSettlementSweep() {
   return result
 }
 
-/** Admin override: clear a held referral for payout on the next sweep phase. */
+/**
+ * Admin override: approve a held or rejected referral and pay it out.
+ *
+ * Restore, ledger repair and payout run in ONE transaction so a crash cannot
+ * leave the referral APPROVED with its ledger rows half-restored. A referral
+ * auto-rejected at signup never accrued ledger rows: if the referred customer
+ * has already completed a visit, the rows are written now (current settings)
+ * and paid; otherwise it goes back to PENDING and accrues on the first visit
+ * like any other referral, instead of paying a default amount with no ledger.
+ */
 export async function approveReferral({ referralId, actorUserId }) {
   await ensureLoyaltySchema()
-  const { rows } = await pool.query(
-    `
-      UPDATE referrals
-      SET status = 'APPROVED', approved_at = NOW(), rejected_reason = NULL, updated_at = NOW()
-      WHERE id = $1 AND status IN ('COOLING', 'FIRST_ACTION_DONE', 'REJECTED')
-      RETURNING *
-    `,
-    [referralId]
-  )
-  const referral = rows[0]
-  if (!referral) throw Object.assign(new Error("Referral is not awaiting a decision"), { code: "BAD_REQUEST" })
-  // An admin re-approving a rejected referral needs its reversed entries back in
-  // play, otherwise the payout would credit a balance with no matching ledger row.
-  await pool.query(
-    `UPDATE wallet_transactions SET status = 'PENDING' WHERE referral_id = $1 AND status = 'REVERSED'`,
-    [referral.id]
-  )
-  auditReferralDecision("referral_approved_by_admin", { referralId: referral.id, actorUserId })
-  await settleApprovedReferral(referral)
-  const { rows: fresh } = await pool.query(`SELECT * FROM referrals WHERE id = $1`, [referral.id])
-  return fresh[0] ?? referral
+  const settings = await getLoyaltySettings()
+  const outcome = await withTransaction(async client => {
+    const { rows } = await client.query(
+      `SELECT * FROM referrals WHERE id = $1 AND status IN ('COOLING', 'FIRST_ACTION_DONE', 'REJECTED') FOR UPDATE`,
+      [referralId]
+    )
+    const referral = rows[0]
+    if (!referral) return null
+    await client.query(
+      `UPDATE wallet_transactions SET status = 'PENDING' WHERE referral_id = $1 AND status = 'REVERSED'`,
+      [referral.id]
+    )
+    const { rows: ledgerRows } = await client.query(
+      `SELECT COUNT(*)::INT AS count FROM wallet_transactions WHERE referral_id = $1 AND status = 'PENDING'`,
+      [referral.id]
+    )
+    await client.query(`UPDATE users SET referred_by = $2 WHERE id = $1 AND referred_by IS NULL`, [
+      referral.referred_user_id,
+      referral.referrer_id,
+    ])
+    if (Number(ledgerRows[0]?.count ?? 0) === 0) {
+      const { rows: visits } = await client.query(
+        `SELECT EXISTS (SELECT 1 FROM bookings WHERE created_by = $1 AND status = 'COMPLETED') AS visited`,
+        [referral.referred_user_id]
+      )
+      if (!visits[0]?.visited) {
+        await client.query(
+          `UPDATE referrals SET status = 'PENDING', rejected_reason = NULL, updated_at = NOW() WHERE id = $1`,
+          [referral.id]
+        )
+        return { deferred: true, payout: null }
+      }
+      const referrerAmount = Math.max(0, Number(settings.referrerRewardPoints) || 0)
+      const welcomeAmount = Math.max(0, Number(settings.referredWelcomePoints) || 0)
+      await client.query(
+        `UPDATE referrals SET reward_amount = $2, welcome_points = $3, first_action_at = COALESCE(first_action_at, NOW()) WHERE id = $1`,
+        [referral.id, referrerAmount, welcomeAmount]
+      )
+      if (referrerAmount > 0) {
+        await client.query(
+          `INSERT INTO wallet_transactions (id, user_id, type, source, status, amount, referral_id, description) VALUES ($1,$2,'CREDIT','REFERRAL','PENDING',$3,$4,$5)`,
+          [uuid(), referral.referrer_id, referrerAmount, referral.id, "Referral reward — your friend completed their first visit"]
+        )
+      }
+      if (welcomeAmount > 0) {
+        await client.query(
+          `INSERT INTO wallet_transactions (id, user_id, type, source, status, amount, referral_id, description) VALUES ($1,$2,'CREDIT','REFERRAL','PENDING',$3,$4,$5)`,
+          [uuid(), referral.referred_user_id, welcomeAmount, referral.id, "Welcome bonus for joining via referral"]
+        )
+      }
+    }
+    await client.query(
+      `UPDATE referrals SET status = 'APPROVED', approved_at = NOW(), rejected_reason = NULL, updated_at = NOW() WHERE id = $1`,
+      [referral.id]
+    )
+    return { deferred: false, payout: await payoutApprovedReferralTx(client, referral.id) }
+  })
+  if (!outcome) throw Object.assign(new Error("Referral is not awaiting a decision"), { code: "BAD_REQUEST" })
+  auditReferralDecision(outcome.deferred ? "referral_restored_by_admin" : "referral_approved_by_admin", { referralId, actorUserId })
+  notifyReferralPayout(outcome.payout)
+  const { rows: fresh } = await pool.query(`SELECT * FROM referrals WHERE id = $1`, [referralId])
+  return fresh[0] ?? null
 }
 
 /** Admin override: reject a referral and reverse anything it accrued. */
@@ -822,8 +896,8 @@ export async function rejectReferral({ referralId, reason, actorUserId }) {
 
 export async function isFirstTimeCustomer(userId) {
   if (!userId) return false
-  const { rows } = await pool.query(`SELECT COUNT(*)::INT AS count FROM bookings WHERE created_by = $1`, [userId])
-  return Number(rows[0]?.count ?? 0) === 0
+  const { rows } = await pool.query(`SELECT EXISTS (SELECT 1 FROM bookings WHERE created_by = $1) AS has_booking`, [userId])
+  return !rows[0]?.has_booking
 }
 
 /**
@@ -1176,6 +1250,7 @@ export async function getCustomerRewardVault({ userId, gender }) {
       JOIN users u ON u.id = r.referred_user_id
       WHERE r.referrer_id = $1 AND r.status = 'REWARDED' AND r.card_drawn = FALSE
       ORDER BY r.rewarded_at ASC
+      LIMIT 100
     `,
     [userId]
   )
@@ -1242,7 +1317,7 @@ export async function drawRewardCard({ userId, referralId, gender }) {
   await withTransaction(async client => {
     // Conditional claim: the check above is a read, so two concurrent draws both pass it.
     // Only the request that flips card_drawn FALSE -> TRUE gets to mint a voucher.
-    const claimed = await client.query(`UPDATE referrals SET card_drawn = TRUE WHERE id = $1 AND card_drawn = FALSE`, [referral.id])
+    const claimed = await client.query(`UPDATE referrals SET card_drawn = TRUE WHERE id = $1 AND card_drawn = FALSE AND status = 'REWARDED'`, [referral.id])
     if (!claimed.rowCount) {
       throw Object.assign(new Error("You've already claimed this referral's reward"), { code: "BAD_REQUEST" })
     }

@@ -308,20 +308,23 @@ export async function listInbox({ filter = "all", q, limit } = {}) {
     where.push(`(u.name ILIKE $${values.length} OR u.email ILIKE $${values.length} OR u.phone ILIKE $${values.length} OR c.last_message_preview ILIKE $${values.length})`)
   }
   values.push(Math.min(Math.max(Number(limit) || 100, 1), 200))
-  const { rows } = await pool.query(
-    `${CONVERSATION_SELECT}
-      ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-      ORDER BY (c.last_message_seq > c.salon_last_read_seq) DESC, c.last_message_at DESC NULLS LAST
-      LIMIT $${values.length}`,
-    values
-  )
-  const counts = await pool.query(`
-    SELECT
-      COUNT(*) FILTER (WHERE last_message_seq > salon_last_read_seq)::INT AS unread_threads,
-      COALESCE(SUM(GREATEST(0, last_message_seq - salon_last_read_seq)), 0)::INT AS unread_messages,
-      COUNT(*) FILTER (WHERE status = 'OPEN')::INT AS open_threads
-    FROM support_conversations
-  `)
+  // Independent reads: run them together instead of back to back.
+  const [{ rows }, counts] = await Promise.all([
+    pool.query(
+      `${CONVERSATION_SELECT}
+        ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+        ORDER BY (c.last_message_seq > c.salon_last_read_seq) DESC, c.last_message_at DESC NULLS LAST
+        LIMIT $${values.length}`,
+      values
+    ),
+    pool.query(`
+      SELECT
+        COUNT(*) FILTER (WHERE last_message_seq > salon_last_read_seq)::INT AS unread_threads,
+        COALESCE(SUM(GREATEST(0, last_message_seq - salon_last_read_seq)), 0)::INT AS unread_messages,
+        COUNT(*) FILTER (WHERE status = 'OPEN')::INT AS open_threads
+      FROM support_conversations
+    `),
+  ])
   return {
     conversations: rows.map(row => toConversation(row, "SALON")),
     counts: {
