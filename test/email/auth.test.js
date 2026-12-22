@@ -3,6 +3,7 @@ import { sesApi, TEST_EMAIL_ENV } from "../helpers/setup.js"
 import test from "node:test"
 import assert from "node:assert/strict"
 import bcrypt from "bcryptjs"
+import { verifyPassword } from "../../src/lib/password-hash.js"
 import { randomUUID } from "node:crypto"
 import admin from "firebase-admin"
 import { createUser, pool, prepareDatabase, resetData } from "../helpers/fixtures.js"
@@ -51,7 +52,7 @@ test("registration creates a pending, unverified account and mails a link", asyn
   assert.equal(user.email_verified, false)
   assert.equal(user.phone_verified, false)
   assert.ok(user.pending_email_signup_at)
-  assert.ok(await bcrypt.compare(form.password, user.password_hash))
+  assert.ok((await verifyPassword(form.password, user.password_hash)).ok)
   assert.equal(mail.to, form.email)
   assert.match(mail.subject, /Confirm your email/)
   assert.ok(mail.text.includes(`https://sahasra-test.in/auth/verify-email?token=${token}`))
@@ -91,7 +92,7 @@ test("a duplicate email gets the same answer and a note to the mailbox, not a ne
   const note = sesApi.calls.find(call => call.to === form.email)
   assert.match(note.subject, /Sign-in help/)
   const user = await userByEmail(form.email)
-  assert.ok(await bcrypt.compare(form.password, user.password_hash), "existing password must not change")
+  assert.ok((await verifyPassword(form.password, user.password_hash)).ok, "existing password must not change")
   assert.equal((await pool.query(`SELECT COUNT(*)::int AS n FROM users WHERE phone = '+919876500003'`)).rows[0].n, 0)
 })
 
@@ -185,7 +186,7 @@ test("registering again before confirming replaces the details and sends a fresh
   await drainOutbox()
   const user = await userByEmail(form.email)
   assert.equal(user.name, "Asha Devi Rao")
-  assert.ok(await bcrypt.compare("second-password-2", user.password_hash))
+  assert.ok((await verifyPassword("second-password-2", user.password_hash)).ok)
   assert.equal((await pool.query(`SELECT COUNT(*)::int AS n FROM users`)).rows[0].n, 1)
 })
 
@@ -224,7 +225,7 @@ test("password reset: same answer for any address, single use, sessions revoked"
   const done = await app.post("/api/auth/password-reset/complete", { token: resetToken, newPassword: "brand-new-pass-3" })
   assert.equal(done.status, 200)
   const user = await userByEmail(form.email)
-  assert.ok(await bcrypt.compare("brand-new-pass-3", user.password_hash))
+  assert.ok((await verifyPassword("brand-new-pass-3", user.password_hash)).ok)
   assert.equal(user.app_session_epoch, 4, "existing sessions must be revoked")
   assert.equal((await login(form.email, form.password)).status, 401)
   assert.equal((await login(form.email, "brand-new-pass-3")).status, 200)
@@ -244,7 +245,7 @@ test("password reset: an expired token is refused and the password stays", async
   await pool.query(`UPDATE email_tokens SET expires_at = NOW() - interval '1 minute' WHERE purpose = 'RESET_PASSWORD'`)
   assert.equal((await app.post("/api/auth/password-reset/validate", { token: resetToken })).body.valid, false)
   assert.equal((await app.post("/api/auth/password-reset/complete", { token: resetToken, newPassword: "brand-new-pass-3" })).status, 400)
-  assert.ok(await bcrypt.compare(form.password, (await userByEmail(form.email)).password_hash))
+  assert.ok((await verifyPassword(form.password, (await userByEmail(form.email)).password_hash)).ok)
 })
 
 test("password reset: simultaneous submits cannot both win", async () => {
@@ -282,7 +283,9 @@ test("walk-in accounts: not blocked as signups, never purged, activated by a res
   await runEmailMaintenance({ config: { pendingSignupRetentionHours: 24 } })
   assert.ok(await userByEmail("walkin@customer-mail.in"), "maintenance must not delete a walk-in")
   const attempt = await login("walkin@customer-mail.in", "whatever-pass")
-  assert.equal(attempt.body.error, "SET_PASSWORD_REQUIRED")
+  // No password to prove, so the answer is the generic one: it must not reveal the account exists.
+  assert.equal(attempt.status, 401)
+  assert.equal(attempt.body.error, "Invalid credentials")
   await app.post("/api/auth/request-password-reset", { email: "walkin@customer-mail.in" })
   await drainOutbox()
   await app.post("/api/auth/password-reset/complete", { token: linkToken(sesApi.calls.at(-1)), newPassword: "first-password-1" })
@@ -327,7 +330,8 @@ test("Google arriving at a pending signup claims it and erases the unproven pass
   assert.equal(user.firebase_uid, "firebase-uid-1")
   assert.equal(user.marketing_email_consent, false, "consent typed by an unproven registrant must not apply")
   assert.equal((await app.post("/api/auth/verify-email", { token })).body.status, "EXPIRED")
-  assert.equal((await login(form.email, form.password)).body.error, "GOOGLE_ACCOUNT")
+  // A Google-only account has no password to prove; it gets the same answer as an unknown address.
+  assert.equal((await login(form.email, form.password)).body.error, "Invalid credentials")
 })
 
 test("/session: Google sign-in still works, and phone rules follow the flag", async () => {
@@ -468,4 +472,21 @@ test("an unused legacy staff invitation can register through the normal email fo
   assert.equal(row.email_verified, false)
   assert.equal((await app.post("/api/auth/verify-email", { token })).status, 200)
   assert.equal((await login(form.email, form.password)).body.user.role, "USER")
+})
+
+test("login: an old bcrypt hash still signs in and is upgraded to scrypt", async () => {
+  const id = randomUUID()
+  const hash = await bcrypt.hash("legacy-pass-1", 4)
+  await pool.query(
+    `INSERT INTO users (id, name, email, phone, role, account_status, latitude, longitude, password_hash, email_verified, phone_verified, auth_provider)
+     VALUES ($1, 'Legacy User', 'legacy@customer-mail.in', '+919876500088', 'USER', 'ACTIVE', 0, 0, $2, TRUE, TRUE, 'PASSWORD')`,
+    [id, hash]
+  )
+  assert.equal((await login("legacy@customer-mail.in", "wrong-pass-1")).body.error, "Invalid credentials")
+  assert.equal((await userByEmail("legacy@customer-mail.in")).password_hash, hash, "a failed login must not touch the hash")
+  assert.equal((await login("legacy@customer-mail.in", "legacy-pass-1")).status, 200)
+  const upgraded = (await userByEmail("legacy@customer-mail.in")).password_hash
+  assert.ok(upgraded.startsWith("scrypt$"), "the hash is upgraded on a successful login")
+  assert.ok((await verifyPassword("legacy-pass-1", upgraded)).ok)
+  assert.equal((await login("legacy@customer-mail.in", "legacy-pass-1")).status, 200)
 })

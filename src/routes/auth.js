@@ -44,7 +44,8 @@ import {
   registerRateLimit,
   resendVerificationRateLimit,
 } from "../middleware/rate-limiters.js"
-import bcrypt from "bcryptjs"
+import { hashPassword, verifyAgainstDummy, verifyPassword } from "../lib/password-hash.js"
+import { disconnectUserSockets } from "../realtime/socket-gateway.js"
 import { isSessionTokenLive } from "../middleware/auth.js"
 import { signStaffAccessToken, verifyStaffAccessToken } from "../lib/tokens.js"
 import { emailConfig, publicAuthConfig } from "../email/config.js"
@@ -63,12 +64,6 @@ import {
 const isProduction = process.env.NODE_ENV === "production"
 const router = express.Router()
 
-let unknownUserHashPromise = null
-/** A real bcrypt hash of a random value: compared against when the address is not registered. */
-function unknownUserHash() {
-  unknownUserHashPromise ??= bcrypt.hash(randomBytes(24).toString("hex"), 12)
-  return unknownUserHashPromise
-}
 
 /**
  * Normalizes email for comparisons so DB rows with accidental spaces still match Firebase / login input.
@@ -362,7 +357,7 @@ async function handlePostSession(req, res) {
     if (signupPassword && (signupPassword.length < 8 || Buffer.byteLength(signupPassword) > 72)) {
       return res.status(400).json({ error: "Password must be between 8 and 72 characters" })
     }
-    const signupPasswordHash = signupPassword ? await bcrypt.hash(signupPassword, 12) : null
+    const signupPasswordHash = signupPassword ? await hashPassword(signupPassword) : null
     // Recorded now, while the token that authorized this signup is in hand. After
     // this request the only trace of *how* they signed up would be a NULL
     // password_hash, which cannot tell a Google customer apart from one whose
@@ -558,7 +553,9 @@ async function handleValidatePasswordReset(req, res) {
  */
 async function handleCompletePasswordReset(req, res) {
   const ip = getClientIp(req)
-  const { email } = await completePasswordReset({ token: req.body?.token, newPassword: req.body?.newPassword, ip })
+  const { email, userId } = await completePasswordReset({ token: req.body?.token, newPassword: req.body?.newPassword, ip })
+  // The reset revoked every session; close the live sockets opened under them right away.
+  if (userId) disconnectUserSockets(userId)
   await clearPasswordLoginFailures(ip, normalizeEmailForLookup(email))
   return res.json({ success: true })
 }
@@ -600,50 +597,48 @@ async function handleAppLogin(req, res) {
     [normalizedEmail]
   )
   const user = rows[0]
-  if (!user) {
-    // Same work as a wrong password, so response time does not reveal which addresses exist.
-    await bcrypt.compare(`${password ?? ""}`, await unknownUserHash())
+  // Nothing about the account (unconfirmed, inactive, Google-only, no password yet) is said until
+  // the caller has proved the password. Before, those answers came first, so anyone could probe an
+  // address and learn whether it is registered and how. An unknown address, an account with no
+  // password and a wrong password all get the same answer after the same amount of work.
+  const check = user?.password_hash
+    ? await verifyPassword(`${password ?? ""}`, user.password_hash)
+    : await verifyAgainstDummy(`${password ?? ""}`)
+  if (!check.ok) {
     await recordPasswordLoginFailure(ip, normalizedEmail)
-    auditAuthAsync("auth", "login_failure", { ip, reason: "unknown_user", emailHint: `${normalizedEmail.slice(0, 2)}…` })
+    let reason = "bad_password"
+    if (!user) reason = "unknown_user"
+    else if (!user.password_hash) {
+      // Kept for the audit trail only; the caller is not told.
+      reason = (await resolveStoredAuthProvider(user)) === AUTH_PROVIDER_GOOGLE ? "google_account_password_login" : "password_not_set"
+    }
+    auditAuthAsync("auth", "login_failure", {
+      ip,
+      reason,
+      ...(user ? { userId: user.id } : { emailHint: `${normalizedEmail.slice(0, 2)}…` }),
+    })
     return res.status(401).json({ error: "Invalid credentials" })
   }
+  // The password is right from here on, so the specific answers below are safe to give.
   if (user.pending_email_signup_at) {
-    // Only someone holding the right password learns the account is unconfirmed; to anyone else
-    // this looks like any other wrong password.
-    if (!(await bcrypt.compare(`${password ?? ""}`, user.password_hash ?? ""))) {
-      await recordPasswordLoginFailure(ip, normalizedEmail)
-      auditAuthAsync("auth", "login_failure", { ip, reason: "bad_password", userId: user.id })
-      return res.status(401).json({ error: "Invalid credentials" })
-    }
     auditAuthAsync("auth", "login_failure", { ip, reason: "email_not_verified", userId: user.id })
     return res.status(403).json({ error: "EMAIL_NOT_VERIFIED" })
   }
   if (user.account_status !== "ACTIVE") {
     auditAuthAsync("auth", "login_failure", { ip, reason: "account_not_active", userId: user.id })
-    // A walk-in created at reception used to finish activation through phone OTP. With phone
-    // verification off, the emailed reset link is how they set a first password.
-    const noPhoneRoute = !emailConfig().phoneVerificationEnabled && user.role === "USER" && !user.password_hash
-    return res.status(401).json({ error: noPhoneRoute ? "SET_PASSWORD_REQUIRED" : "VERIFY_PHONE_FIRST" })
+    return res.status(401).json({ error: "VERIFY_PHONE_FIRST" })
   }
-  if (!user.password_hash) {
-    // No app password can mean two different things, and answering with the wrong
-    // one sends the customer somewhere that cannot help them. A Google account has
-    // no password to set — its credential lives with Google — so it is told to use
-    // Google. Everything else (a reception-created walk-in, a staff row mid-setup)
-    // genuinely does need to set one.
-    const provider = await resolveStoredAuthProvider(user)
-    if (provider === AUTH_PROVIDER_GOOGLE) {
-      auditAuthAsync("auth", "login_failure", { ip, reason: "google_account_password_login", userId: user.id })
-      return res.status(401).json({ error: "GOOGLE_ACCOUNT" })
+  if (check.needsRehash) {
+    // Old bcrypt hash: store a scrypt one now that the plain password is in hand (lib/password-hash.js).
+    try {
+      await pool.query("UPDATE users SET password_hash = $2 WHERE id = $1 AND password_hash = $3", [
+        user.id,
+        await hashPassword(`${password}`),
+        user.password_hash,
+      ])
+    } catch (error) {
+      console.error("password_rehash_failed", { userId: user.id, error: error?.message })
     }
-    auditAuthAsync("auth", "login_failure", { ip, reason: "password_not_set", userId: user.id })
-    return res.status(401).json({ error: "SET_PASSWORD_REQUIRED" })
-  }
-  const isValidPassword = await bcrypt.compare(`${password ?? ""}`, user.password_hash)
-  if (!isValidPassword) {
-    await recordPasswordLoginFailure(ip, normalizedEmail)
-    auditAuthAsync("auth", "login_failure", { ip, reason: "bad_password", userId: user.id })
-    return res.status(401).json({ error: "Invalid credentials" })
   }
   await clearPasswordLoginFailures(ip, normalizedEmail)
   const { rows: epochRows } = await pool.query("SELECT app_session_epoch FROM users WHERE id = $1", [user.id])
@@ -699,10 +694,12 @@ async function handleLogout(req, res) {
     try {
       const payload = await verifyStaffAccessToken(token)
       if (payload?.sub && !payload.jti) {
-        await pool.query(
+        const revoked = await pool.query(
           "UPDATE users SET app_session_epoch = app_session_epoch + 1 WHERE id = $1 AND app_session_epoch = $2",
           [payload.sub, Number(payload.sv ?? 0)]
         )
+        // Sockets opened under the revoked sessions stop receiving data now, on every instance.
+        if (revoked.rowCount) disconnectUserSockets(payload.sub)
       }
     } catch {
       // Expired/invalid cookie: nothing to revoke.
@@ -731,7 +728,8 @@ async function handleStaffLogout(req, res) {
       const payload = await verifyStaffAccessToken(token)
       // Revoke server-side too, so a copied cookie stops working immediately.
       if (payload.jti) {
-        await pool.query("UPDATE users SET staff_session_jti = NULL WHERE id = $1 AND staff_session_jti = $2", [payload.sub, payload.jti])
+        const revoked = await pool.query("UPDATE users SET staff_session_jti = NULL WHERE id = $1 AND staff_session_jti = $2", [payload.sub, payload.jti])
+        if (revoked.rowCount) disconnectUserSockets(payload.sub)
       }
     } catch {
       // ignore invalid token
@@ -811,7 +809,7 @@ async function handleCompleteDbPasswordReset(req, res) {
       return res.status(400).json({ error: "Password must be between 8 and 72 characters" })
     }
     const { email } = await verifyPasswordResetOobCode(code)
-    const hashedPassword = await bcrypt.hash(`${newPassword}`, 12)
+    const hashedPassword = await hashPassword(`${newPassword}`)
     const lookupEmail = normalizeEmailForLookup(email)
     const { rows } = await pool.query(
       `
@@ -844,6 +842,8 @@ async function handleCompleteDbPasswordReset(req, res) {
       auditAuthAsync("auth", "password_reset_complete_failure", { ip, reason: "update_rowcount", userId: row.id, rowCount: updateResult.rowCount })
       return res.status(500).json({ error: "Could not persist new password" })
     }
+    // Sessions were revoked above; live sockets opened under them go too, not at the next sweep.
+    disconnectUserSockets(row.id)
     const disposableFirebasePassword = randomBytes(24).toString("base64url")
     await consumePasswordResetOobWithPassword(code, disposableFirebasePassword)
     auditAuthAsync("auth", "password_reset_complete_success", { ip, userId: row.id, emailHint: `${lookupEmail.slice(0, 2)}…` })

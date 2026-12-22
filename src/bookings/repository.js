@@ -207,12 +207,20 @@ export async function listBookings(filters) {
   }
 }
 
-export async function listBookingsForCustomer({ customerEmail, customerPhone, limit = 50, offset = 0 }) {
+/**
+ * A customer's bookings: the ones they created, plus ones whose contact e-mail / phone they have
+ * verified (see `bookings/ownership.js`). Pass only verified values for e-mail and phone.
+ */
+export async function listBookingsForCustomer({ customerUserId = null, customerEmail, customerPhone, limit = 50, offset = 0 }) {
   // A blank e-mail or phone must match nothing. Passed as '' it matched every booking stored
   // with a blank value, showing one customer other customers' bookings.
   customerEmail = `${customerEmail ?? ""}`.trim() || null
   customerPhone = `${customerPhone ?? ""}`.trim() || null
-  const values = [customerEmail, customerPhone, limit, offset]
+  customerUserId = `${customerUserId ?? ""}`.trim() || null
+  if (!customerUserId && !customerEmail && !customerPhone) {
+    return { bookings: [], pagination: { limit, offset, total: 0 } }
+  }
+  const values = [customerEmail, customerPhone, limit, offset, customerUserId]
   const { rows } = await pool.query(
     `
       SELECT
@@ -243,7 +251,7 @@ export async function listBookingsForCustomer({ customerEmail, customerPhone, li
         b.updated_at
       FROM bookings b
       LEFT JOIN users u ON u.id = b.stylist_id
-      WHERE (lower(b.customer_email) = lower($1) OR b.customer_phone = $2)
+      WHERE (lower(b.customer_email) = lower($1) OR b.customer_phone = $2 OR b.created_by = $5::uuid)
         AND b.hidden_from_customer_at IS NULL
       ORDER BY b.starts_at DESC
       LIMIT $3
@@ -255,10 +263,10 @@ export async function listBookingsForCustomer({ customerEmail, customerPhone, li
     `
       SELECT COUNT(*)::INT AS total
       FROM bookings
-      WHERE (lower(customer_email) = lower($1) OR customer_phone = $2)
+      WHERE (lower(customer_email) = lower($1) OR customer_phone = $2 OR created_by = $3::uuid)
         AND hidden_from_customer_at IS NULL
     `,
-    [customerEmail, customerPhone]
+    [customerEmail, customerPhone, customerUserId]
   )
   return {
     bookings: rows.map(toBookingDto),

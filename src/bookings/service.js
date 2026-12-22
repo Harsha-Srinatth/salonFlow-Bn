@@ -1,4 +1,5 @@
 import { v4 as uuid } from "uuid"
+import { customerOwnsBooking, verifiedCustomerIdentity } from "./ownership.js"
 import { getCustomerVisitSnapshot } from "../customers/service.js"
 import {
   addDaysToDateString,
@@ -529,8 +530,9 @@ export async function autoMarkNoShowBookings({ publishEvent } = {}) {
   return updated
 }
 
-export async function listCustomerBookings({ customerEmail, customerPhone, limit, offset, publishEvent } = {}) {
-  return listBookingsForCustomer({ customerEmail, customerPhone, limit, offset })
+export async function listCustomerBookings({ actorUser, limit, offset, publishEvent } = {}) {
+  const { userId, email, phone } = verifiedCustomerIdentity(actorUser)
+  return listBookingsForCustomer({ customerUserId: userId, customerEmail: email, customerPhone: phone, limit, offset })
 }
 
 export async function listBookableServices() {
@@ -1436,17 +1438,6 @@ export async function updateReceptionBookingLifecycle({ bookingId, payload, acto
   if (!updated) throw Object.assign(new Error("Booking not found"), { code: "NOT_FOUND" })
   if (publishEvent) publishEvent("booking.updated.v1", updated)
   return updated
-}
-
-function customerOwnsBooking(booking, actorUser) {
-  const email = `${actorUser?.email ?? ""}`.trim().toLowerCase()
-  const phone = `${actorUser?.phone ?? ""}`.trim()
-  const bookingEmail = `${booking?.customerEmail ?? ""}`.trim().toLowerCase()
-  const bookingPhone = `${booking?.customerPhone ?? ""}`.trim()
-  if (booking?.createdBy && actorUser?.id && booking.createdBy === actorUser.id) return true
-  if (email && bookingEmail && email === bookingEmail) return true
-  if (phone && bookingPhone && phone === bookingPhone) return true
-  return false
 }
 
 export async function getCustomerCancellationPreview({ bookingId, actorUser }) {

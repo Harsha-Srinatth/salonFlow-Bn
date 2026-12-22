@@ -12,7 +12,7 @@
  */
 import admin from "firebase-admin"
 import { randomUUID } from "node:crypto"
-import bcrypt from "bcryptjs"
+import { hashPassword } from "../lib/password-hash.js"
 import { pool } from "../lib/db-pool.js"
 import { auditAuthAsync } from "../lib/audit-log.js"
 import { AUTH_PROVIDER_PASSWORD, resolveSignupAuthProvider } from "../lib/auth-provider.js"
@@ -32,7 +32,6 @@ import {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const E164_RE = /^\+[1-9]\d{7,14}$/
-const BCRYPT_ROUNDS = 12
 
 function reject(status, error) {
   return Object.assign(new Error(error), { status, expose: true })
@@ -114,7 +113,7 @@ export async function registerCustomer({ name, email, password, phone, gender, m
   if (!cleanGender) throw reject(400, "Please select your gender to complete registration")
 
   // Before any lookup, so a known address and an unknown one take the same time.
-  const passwordHash = await bcrypt.hash(`${password}`, BCRYPT_ROUNDS)
+  const passwordHash = await hashPassword(`${password}`)
   const meta = JSON.stringify({
     marketingConsent: marketingConsent === true,
     referralCode: `${referralCode ?? ""}`.trim().toUpperCase().slice(0, 64),
@@ -310,7 +309,7 @@ export async function completePasswordReset({ token, newPassword, ip }) {
   const raw = `${token ?? ""}`.trim()
   if (!raw) throw reject(400, "RESET_LINK_INVALID")
   if (!isAcceptablePassword(newPassword)) throw reject(400, "Password must be between 8 and 72 characters")
-  const passwordHash = await bcrypt.hash(`${newPassword}`, BCRYPT_ROUNDS)
+  const passwordHash = await hashPassword(`${newPassword}`)
   const result = await inTransaction(async client => {
     const userId = await consumeEmailToken(client, { raw, purpose: TOKEN_RESET_PASSWORD })
     if (!userId) return null
@@ -339,5 +338,5 @@ export async function completePasswordReset({ token, newPassword, ip }) {
   }
   auditAuthAsync("auth", "password_reset_complete_success", { ip, userId: result.userId, emailHint: maskEmail(result.email) })
   kickEmailWorker()
-  return { email: result.email }
+  return { email: result.email, userId: result.userId }
 }

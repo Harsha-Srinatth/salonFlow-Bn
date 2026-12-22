@@ -182,8 +182,7 @@ export async function listCustomerBookingsController(req, res, { publishEvent } 
     const limit = clampInt(req.query.limit, 50, 1, 100)
     const offset = clampInt(req.query.offset, 0, 0, Number.MAX_SAFE_INTEGER)
     const result = await listCustomerBookings({
-      customerEmail: req.appUser.email,
-      customerPhone: req.appUser.phone,
+      actorUser: req.appUser,
       limit,
       offset,
       publishEvent,

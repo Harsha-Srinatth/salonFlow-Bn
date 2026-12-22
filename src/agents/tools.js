@@ -3,6 +3,7 @@ import { SALON_TIMEZONE, SALON_TODAY_START_SQL, addDaysToDateString, salonDateSt
 import { normalizeCustomerGender } from "../lib/gender.js"
 import { roundMoney } from "../lib/money.js"
 import { listServiceCatalog, listBookingsForCustomer } from "../bookings/repository.js"
+import { verifiedCustomerIdentity } from "../bookings/ownership.js"
 import { listAvailableSlots } from "../bookings/service.js"
 import { getCustomerOffersForUser, getMembershipSegmentForUser } from "../offers/service.js"
 import { getPublicBusinessInfo } from "../business/service.js"
@@ -296,7 +297,14 @@ export const TOOLS = {
     },
     async run(ctx) {
       // Identity comes from the authenticated session, never from model input.
-      const { bookings } = await listBookingsForCustomer({ customerEmail: ctx.user.email, customerPhone: ctx.user.phone, limit: 10, offset: 0 })
+      const identity = verifiedCustomerIdentity(ctx.user)
+      const { bookings } = await listBookingsForCustomer({
+        customerUserId: identity.userId,
+        customerEmail: identity.email,
+        customerPhone: identity.phone,
+        limit: 10,
+        offset: 0,
+      })
       return {
         bookings: bookings.map(booking => ({
           services: booking.services?.length ? booking.services.map(item => item.name).filter(Boolean) : [booking.service],

@@ -1,4 +1,5 @@
 import { v4 as uuid } from "uuid"
+import { customerOwnsBooking } from "../bookings/ownership.js"
 import { pool } from "../lib/db-pool.js"
 import { createSchemaEnsurer } from "../lib/schema-guard.js"
 import { getBookingById } from "../bookings/repository.js"
@@ -63,17 +64,6 @@ const TAG_SET = new Set(FEEDBACK_TAGS)
 function normalizeTags(tags) {
   if (!Array.isArray(tags)) return []
   return [...new Set(tags.map(tag => `${tag ?? ""}`.trim()).filter(tag => TAG_SET.has(tag)))].slice(0, 6)
-}
-
-function customerOwnsBooking(booking, actorUser) {
-  const email = `${actorUser?.email ?? ""}`.trim().toLowerCase()
-  const phone = `${actorUser?.phone ?? ""}`.trim()
-  const bookingEmail = `${booking?.customerEmail ?? ""}`.trim().toLowerCase()
-  const bookingPhone = `${booking?.customerPhone ?? ""}`.trim()
-  if (booking?.createdBy && actorUser?.id && booking.createdBy === actorUser.id) return true
-  if (email && bookingEmail && email === bookingEmail) return true
-  if (phone && bookingPhone && phone === bookingPhone) return true
-  return false
 }
 
 function toFeedbackDto(row) {

@@ -18,12 +18,72 @@ import { ensureMembershipSchema } from "./service.js"
  * which serialises on the purchase row, so one payment can only ever activate once.
  *
  * membership_purchases.status: CREATED (checkout open), PAID, FAILED, EXPIRED,
- * MISMATCH (money captured but amount/currency differ from the order: needs a human), REFUNDED.
+ * MISMATCH (money captured but amount/currency differ from the order: needs a human),
+ * REFUND_PENDING (captured but must go back: the customer already holds a higher plan; the sweep
+ * retries the refund until Razorpay accepts it), REFUNDED.
  */
 
 const RANK = { FREE: 0, BASIC: 1, PREMIUM: 2 }
 const PAID_SEGMENTS = ["BASIC", "PREMIUM"]
 const MAX_SWEEP_ROWS = 50
+/** An order in one of these states has had its money settled one way or another. */
+const SUPERSEDED_REASON = "Superseded by a higher active plan"
+const SETTLED_STATUSES = new Set(["PAID", "REFUNDED", "REFUND_PENDING"])
+
+/** True when the account runs on a plan above `segment` that has not lapsed. */
+function hasHigherActivePlan(user, segment) {
+  const current = `${user?.membership_segment ?? "FREE"}`.toUpperCase()
+  const expires = user?.membership_expires_at
+  const active = current !== "FREE" && (!expires || new Date(expires).getTime() > Date.now())
+  return active && (RANK[current] ?? 0) > (RANK[`${segment ?? ""}`.toUpperCase()] ?? 0)
+}
+
+/**
+ * Refunds one membership payment in full, at most once. Razorpay is asked first whether a refund
+ * we started for this purchase and reason already exists (a retry after a crash or a redelivered
+ * webhook), so the same payment is never refunded twice.
+ */
+async function refundMembershipPaymentOnce({ purchaseRef, paymentId, amountPaise, reason }) {
+  const existing = ((await razorpay.fetchPaymentRefunds(paymentId))?.items ?? []).find(
+    item => item?.notes?.purchase_ref === purchaseRef && item?.notes?.reason === reason
+  )
+  if (existing) return existing
+  return razorpay.refundPayment({ paymentId, amountPaise, notes: { purpose: "membership", purchase_ref: purchaseRef, reason } })
+}
+
+/**
+ * A second payment captured on an order that is already settled. Nothing records it, so the money
+ * goes straight back. A webhook rethrows on failure so Razorpay redelivers it and we try again.
+ */
+async function refundDuplicateMembershipPayment(row, gp, source) {
+  try {
+    const refund = await refundMembershipPaymentOnce({ purchaseRef: row.id, paymentId: gp.id, amountPaise: gp.amount, reason: "duplicate_payment" })
+    mlog("duplicate_payment_refunded", { purchaseRef: row.id, paymentId: gp.id, refundId: refund?.id ?? null, source })
+    return { result: "DUPLICATE_REFUNDED" }
+  } catch (error) {
+    mlog("duplicate_payment_refund_failed_needs_attention", { purchaseRef: row.id, paymentId: gp.id, source, code: error?.code ?? error?.message ?? null })
+    if (source === "WEBHOOK") throw error
+    return { result: "DUPLICATE_REFUND_FAILED" }
+  }
+}
+
+/** Refunds a REFUND_PENDING purchase and marks it REFUNDED. Safe to call repeatedly. */
+async function settlePendingRefund(row, source) {
+  try {
+    const refund = await refundMembershipPaymentOnce({
+      purchaseRef: row.id,
+      paymentId: row.razorpay_payment_id,
+      amountPaise: Number(row.amount_paise),
+      reason: "superseded_by_higher_plan",
+    })
+    await pool.query(`UPDATE membership_purchases SET status = 'REFUNDED', updated_at = NOW() WHERE id = $1 AND status = 'REFUND_PENDING'`, [row.id])
+    mlog("superseded_payment_refunded", { purchaseRef: row.id, refundId: refund?.id ?? null, source })
+    return { result: "REFUNDED" }
+  } catch (error) {
+    mlog("superseded_refund_failed", { purchaseRef: row.id, source, code: error?.code ?? error?.message ?? null })
+    return { result: "REFUND_PENDING" }
+  }
+}
 
 function ttlMinutes() {
   const value = Number(process.env.MEMBERSHIP_CHECKOUT_TTL_MINUTES)
@@ -69,14 +129,17 @@ export async function isMembershipPayment(paymentId) {
 }
 
 export function toPurchaseStatusDto(row) {
-  const state = { PAID: "ACTIVE", CREATED: "PENDING", FAILED: "FAILED", EXPIRED: "EXPIRED", MISMATCH: "REVIEW", REFUNDED: "REFUNDED" }[row.status] ?? "PENDING"
+  const state = { PAID: "ACTIVE", CREATED: "PENDING", FAILED: "FAILED", EXPIRED: "EXPIRED", MISMATCH: "REVIEW", REFUNDED: "REFUNDED", REFUND_PENDING: "REFUNDED" }[row.status] ?? "PENDING"
   const message = {
     ACTIVE: `${row.plan_name} is active.`,
     PENDING: "We have not received confirmation of your payment yet. Your membership is not active until we do.",
     FAILED: "The payment did not go through. You have not been charged.",
     EXPIRED: "This checkout expired. You have not been charged.",
     REVIEW: "Your payment needs a manual check. Please contact the salon.",
-    REFUNDED: "This payment was refunded.",
+    REFUNDED:
+      row.status === "REFUND_PENDING" || row.failure_reason === SUPERSEDED_REASON
+        ? "You already have a higher plan, so this payment is being refunded in full."
+        : "This payment was refunded.",
   }[state]
   return {
     state,
@@ -196,9 +259,22 @@ export async function handleMembershipGatewayPayment({ gp, source }) {
     if (!row) return { result: "UNKNOWN_ORDER" }
     if (gp.amount !== Number(row.amount_paise) || gp.currency !== "INR") return markMismatch(row, gp)
     // Already paid (or refunded) by another payment: do not capture a second one; Razorpay voids it.
-    if ((row.status === "PAID" || row.status === "REFUNDED") && row.razorpay_payment_id !== gp.id) {
+    if (SETTLED_STATUSES.has(row.status) && row.razorpay_payment_id !== gp.id) {
       mlog("duplicate_authorization_skipped", { purchaseRef: row.id, orderId: gp.order_id, paymentId: gp.id, source })
       return { result: "ALREADY_PAID" }
+    }
+    // An old checkout for a lower plan, paid after the customer moved up: capturing it would only
+    // mean refunding it. Left uncaptured, Razorpay voids the authorization on its own.
+    if (row.status === "CREATED") {
+      const { rows: userRows } = await pool.query(`SELECT membership_segment, membership_expires_at FROM users WHERE id = $1`, [row.user_id])
+      if (hasHigherActivePlan(userRows[0], row.segment)) {
+        await pool.query(
+          `UPDATE membership_purchases SET status = 'FAILED', failure_reason = $2, updated_at = NOW() WHERE id = $1 AND status = 'CREATED'`,
+          [row.id, SUPERSEDED_REASON]
+        )
+        mlog("superseded_authorization_skipped", { purchaseRef: row.id, paymentId: gp.id, source })
+        return { result: "SUPERSEDED" }
+      }
     }
     try {
       const captured = pickGatewayPayment(await razorpay.capturePayment({ paymentId: gp.id, amountPaise: Number(row.amount_paise) }))
@@ -234,62 +310,89 @@ async function markMismatch(row, gp) {
 async function settleMembership({ gp, source }) {
   const client = await pool.connect()
   let activated = null
+  let duplicateOf = null
+  let superseded = null
   try {
-    await client.query("BEGIN")
-    const { rows } = await client.query(`SELECT * FROM membership_purchases WHERE razorpay_order_id = $1 FOR UPDATE`, [gp.order_id])
-    const row = rows[0]
-    if (!row) {
-      await client.query("ROLLBACK")
-      return { result: "UNKNOWN_ORDER" }
+    // `break settle` leaves the transaction (already ended) so the Razorpay refund calls below run
+    // after the row lock and the pool client are released.
+    settle: {
+      await client.query("BEGIN")
+      const { rows } = await client.query(`SELECT * FROM membership_purchases WHERE razorpay_order_id = $1 FOR UPDATE`, [gp.order_id])
+      const row = rows[0]
+      if (!row) {
+        await client.query("ROLLBACK")
+        return { result: "UNKNOWN_ORDER" }
+      }
+      if (SETTLED_STATUSES.has(row.status)) {
+        await client.query("ROLLBACK")
+        // The same payment arriving again (callback + webhook) is a no-op. A different captured
+        // payment on a settled order is the customer's money with nothing behind it: refund it.
+        if (!row.razorpay_payment_id || row.razorpay_payment_id === gp.id) return { result: "ALREADY_PAID" }
+        duplicateOf = row
+        break settle
+      }
+      if (gp.amount !== Number(row.amount_paise) || gp.currency !== "INR") {
+        await client.query("ROLLBACK")
+        return markMismatch(row, gp)
+      }
+      const { rows: userRows } = await client.query(`SELECT name, email, phone, membership_segment, membership_expires_at FROM users WHERE id = $1 FOR UPDATE`, [row.user_id])
+      const user = userRows[0]
+      if (!user) {
+        await client.query("ROLLBACK")
+        return markMismatch(row, gp)
+      }
+      // A lower plan paid while a higher one is active (an old checkout finished late). Activating
+      // it would downgrade the customer, so the payment is recorded and refunded instead.
+      if (hasHigherActivePlan(user, row.segment)) {
+        await client.query(
+          `UPDATE membership_purchases SET status = 'REFUND_PENDING', razorpay_payment_id = $2, payment_method = $3, failure_reason = $4,
+             paid_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          [row.id, gp.id, gp.method, SUPERSEDED_REASON]
+        )
+        await client.query("COMMIT")
+        superseded = { ...row, status: "REFUND_PENDING", razorpay_payment_id: gp.id }
+        break settle
+      }
+      // Renewing the same plan before it lapses extends from the current expiry; a new or upgraded
+      // plan starts now.
+      const sameActive = user.membership_segment === row.segment && user.membership_expires_at && new Date(user.membership_expires_at).getTime() > Date.now()
+      const { rows: periodRows } = await client.query(
+        `SELECT COALESCE($1::timestamptz, NOW()) AS starts_at, COALESCE($1::timestamptz, NOW()) + make_interval(months => $2::int) AS expires_at`,
+        [sameActive ? user.membership_expires_at : null, row.duration_months]
+      )
+      const { starts_at: startsAt, expires_at: expiresAt } = periodRows[0]
+      // Cash ledger: revenue reports and the live revenue chart sum this table.
+      const ledger = await createPaymentTransaction({
+        bookingId: null,
+        sourceType: "MEMBERSHIP",
+        customerName: user.name || user.email || "Customer",
+        customerEmail: user.email,
+        customerPhone: user.phone,
+        amount: Number(row.amount),
+        paymentMode: "ONLINE",
+        collectedBy: null,
+        db: client,
+      })
+      await client.query(`UPDATE users SET membership_segment = $2, membership_expires_at = $3 WHERE id = $1`, [row.user_id, row.segment, expiresAt])
+      await client.query(
+        `UPDATE membership_purchases SET status = 'PAID', razorpay_payment_id = $2, payment_method = $3, failure_reason = NULL, payment_transaction_id = $4,
+           starts_at = $5, expires_at = $6, paid_at = NOW(), updated_at = NOW() WHERE id = $1`,
+        [row.id, gp.id, gp.method, ledger?.id ?? null, startsAt, expiresAt]
+      )
+      await client.query("COMMIT")
+      activated = { purchaseRef: row.id, userId: row.user_id, segment: row.segment, expiresAt }
     }
-    if (row.status === "PAID" || row.status === "REFUNDED") {
-      await client.query("ROLLBACK")
-      return { result: "ALREADY_PAID" }
-    }
-    if (gp.amount !== Number(row.amount_paise) || gp.currency !== "INR") {
-      await client.query("ROLLBACK")
-      return markMismatch(row, gp)
-    }
-    const { rows: userRows } = await client.query(`SELECT name, email, phone, membership_segment, membership_expires_at FROM users WHERE id = $1 FOR UPDATE`, [row.user_id])
-    const user = userRows[0]
-    if (!user) {
-      await client.query("ROLLBACK")
-      return markMismatch(row, gp)
-    }
-    // Renewing the same plan before it lapses extends from the current expiry; a new or upgraded
-    // plan starts now.
-    const sameActive = user.membership_segment === row.segment && user.membership_expires_at && new Date(user.membership_expires_at).getTime() > Date.now()
-    const { rows: periodRows } = await client.query(
-      `SELECT COALESCE($1::timestamptz, NOW()) AS starts_at, COALESCE($1::timestamptz, NOW()) + make_interval(months => $2::int) AS expires_at`,
-      [sameActive ? user.membership_expires_at : null, row.duration_months]
-    )
-    const { starts_at: startsAt, expires_at: expiresAt } = periodRows[0]
-    // Cash ledger: revenue reports and the live revenue chart sum this table.
-    const ledger = await createPaymentTransaction({
-      bookingId: null,
-      sourceType: "MEMBERSHIP",
-      customerName: user.name || user.email || "Customer",
-      customerEmail: user.email,
-      customerPhone: user.phone,
-      amount: Number(row.amount),
-      paymentMode: "ONLINE",
-      collectedBy: null,
-      db: client,
-    })
-    await client.query(`UPDATE users SET membership_segment = $2, membership_expires_at = $3 WHERE id = $1`, [row.user_id, row.segment, expiresAt])
-    await client.query(
-      `UPDATE membership_purchases SET status = 'PAID', razorpay_payment_id = $2, payment_method = $3, failure_reason = NULL, payment_transaction_id = $4,
-         starts_at = $5, expires_at = $6, paid_at = NOW(), updated_at = NOW() WHERE id = $1`,
-      [row.id, gp.id, gp.method, ledger?.id ?? null, startsAt, expiresAt]
-    )
-    await client.query("COMMIT")
-    activated = { purchaseRef: row.id, userId: row.user_id, segment: row.segment, expiresAt }
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined)
     mlog("settle_failed", { orderId: gp.order_id, source, code: error?.code ?? error?.message })
     throw error
   } finally {
     client.release()
+  }
+  if (duplicateOf) return refundDuplicateMembershipPayment(duplicateOf, gp, source)
+  if (superseded) {
+    mlog("superseded_payment_captured", { purchaseRef: superseded.id, paymentId: gp.id, source })
+    return settlePendingRefund(superseded, source)
   }
   mlog("activated", { ...activated, source })
   publishPaymentEvent("membership.purchased.v1", { purchaseId: activated.purchaseRef, segment: activated.segment })
@@ -375,6 +478,12 @@ export async function runMembershipSweep() {
       mlog("sweep_row_failed", { purchaseRef: row.id, code: error?.code ?? null })
     }
   }
+  // Captured payments that must go back (superseded plans): retry until Razorpay takes the refund.
+  const { rows: pendingRefunds } = await pool.query(
+    `SELECT * FROM membership_purchases WHERE status = 'REFUND_PENDING' AND razorpay_payment_id IS NOT NULL ORDER BY updated_at ASC LIMIT $1`,
+    [MAX_SWEEP_ROWS]
+  )
+  for (const row of pendingRefunds) await settlePendingRefund(row, "SWEEP")
   // Rows with no order id (order creation crashed mid-way) can never be paid: close them.
   await pool.query(`UPDATE membership_purchases SET status = 'EXPIRED', updated_at = NOW() WHERE status = 'CREATED' AND razorpay_order_id IS NULL AND created_at < NOW() - interval '10 minutes'`)
   // Lapsed paid memberships go back to Free. Memberships with no expiry (granted at the desk) stay.
@@ -427,7 +536,7 @@ export async function listMembershipPurchases({ status, search, limit = 25, offs
   const where = []
   const values = []
   const wanted = `${status ?? ""}`.trim().toUpperCase()
-  if (["CREATED", "PAID", "FAILED", "EXPIRED", "MISMATCH", "REFUNDED"].includes(wanted)) {
+  if (["CREATED", "PAID", "FAILED", "EXPIRED", "MISMATCH", "REFUND_PENDING", "REFUNDED"].includes(wanted)) {
     values.push(wanted)
     where.push(`p.status = $${values.length}`)
   }
